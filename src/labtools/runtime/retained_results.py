@@ -6,6 +6,9 @@ Only the current run is retained by a panel. A new run replaces that retention.
 
 import json
 import math
+import shutil
+import tempfile
+import time
 import uuid
 from contextlib import suppress
 from dataclasses import fields, is_dataclass
@@ -13,6 +16,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
+
+
+def _publish(staging, target):
+    """Publish a complete folder, allowing brief Windows scanner locks."""
+    for delay in (0.05, 0.1, 0.2, 0.4, None):
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(target)
+        try:
+            staging.rename(target)
+        except PermissionError as error:
+            if delay is None or getattr(error, "winerror", None) not in {5, 32, 33}:
+                raise
+            time.sleep(delay)
+        else:
+            return
 
 
 def export_retained(root, result, *, label="experiment", settings=None):
@@ -41,14 +59,16 @@ def export_retained(root, result, *, label="experiment", settings=None):
             return value
         raise TypeError("Unsupported retained result value: " + type(value).__name__)
     document = {"schema_version": 1, "label": label, "settings": encode(settings), "result": encode(result)}
-    target.mkdir(parents=True, exist_ok=False)
+    root.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".retained-", dir=root))
     try:
-        np.savez_compressed(target / "arrays.npz", **arrays)
-        (target / "run.json").write_text(json.dumps(document, indent=2, allow_nan=False), encoding="utf-8")
-        (target / "README.txt").write_text("Retained acquisition export. run.json references arrays.npz members. Load NPZ with allow_pickle=False. No reacquisition was performed.\n")
+        np.savez_compressed(staging / "arrays.npz", **arrays)
+        (staging / "run.json").write_text(json.dumps(document, indent=2, allow_nan=False), encoding="utf-8")
+        (staging / "README.txt").write_text("Retained acquisition export. run.json references arrays.npz members. Load NPZ with allow_pickle=False. No reacquisition was performed.\n", encoding="utf-8")
+        _publish(staging, target)
     except BaseException:
-        # A failed export is not reported as complete; retained data remains in RAM.
+        # Never publish an incomplete result; a hard exit can leave hidden staging.
         with suppress(OSError):
-            (target / "EXPORT_FAILED.txt").write_text("Export did not complete; retry from the retained run.\n")
+            shutil.rmtree(staging)
         raise
     return target
