@@ -828,6 +828,11 @@ class HoribaRangeWindow(QMainWindow):
     def acquire_spectrum(self) -> None:
         if self._spectrometer_busy:
             return
+        if hasattr(self, "retained_run"):
+            from labtools.gui.retained_run_controls import allow_replacement
+
+            if not allow_replacement(self, "Spectrum"):
+                return
         try:
             settings = self._snapshot_settings()
             mode = self._selected_dark_mode()
@@ -858,7 +863,7 @@ class HoribaRangeWindow(QMainWindow):
             f"Acquiring {settings.start_nm:.2f}-{settings.end_nm:.2f} nm ({mode})...",
         )
 
-    def _handle_acquire_done(self, result: SpectrumResult) -> None:
+    def _handle_acquire_done(self, result: SpectrumResult) -> Path | None:
         self.latest_result = result
         x_data, y_data = result.wavelength_nm, result.intensity
         self.ax.clear()
@@ -887,10 +892,11 @@ class HoribaRangeWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001 - GUI boundary reports save failures
             self.set_status(f"Acquisition succeeded, but saving failed: {exc}")
             self._show_error("Save failed", str(exc), traceback.format_exc())
-            return
+            return None
         self.set_status(
             f"{identity} spectrum acquired." + (f" Saved to {saved}." if saved else "")
         )
+        return saved
 
     def _handle_acquire_error(self, error: str) -> None:
         summary = self._exception_summary(error)

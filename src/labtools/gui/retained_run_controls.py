@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -21,14 +22,64 @@ class Retention:
     def __init__(self):
         self.lock = Lock()
         self.value = None
+        self.saved = False
 
-    def set(self, value):
+    def set(self, value, *, saved=False):
         with self.lock:
-            self.value = value
+            self.value, self.saved = value, saved
+
+    def mark_saved(self, value):
+        with self.lock:
+            if self.value is value:
+                self.saved = True
+
+    def unsaved(self):
+        with self.lock:
+            return not self.saved and has_result(self.value)
 
     def get(self):
         with self.lock:
             return self.value
+
+
+def has_result(value):
+    if value is None:
+        return False
+    if isinstance(value, dict):
+        if 'result' in value:
+            return has_result(value['result']) or bool(value.get('progress'))
+        active = value.get('active')
+        if isinstance(active, dict) and (has_result(active.get('result')) or active.get('latest_progress') is not None):
+            return True
+        return any(value.get(key) for key in ('retained_steps', 'point_results', 'maps', 'progress', 'latest_progress'))
+    mask = getattr(value, 'completed_mask', None)
+    if mask is not None:
+        return bool(mask.any())
+    return getattr(value, 'completed_points', 1) > 0
+
+
+def has_unsaved(panel):
+    retained = getattr(panel, 'retained_run', None)
+    if retained is not None:
+        return retained.unsaved()
+    return has_result(getattr(panel, 'last_result', None)) and not getattr(panel, 'result_saved', False)
+
+
+def confirm_discard(parent, names, *, closing=False):
+    action = "Close the workspace" if closing else "Start another run"
+    return QMessageBox.question(
+        parent, "Unsaved results",
+        f"{action} and discard unsaved results from {', '.join(names)}? Choose No to keep them and use Save results.",
+        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        QMessageBox.StandardButton.No,
+    ) == QMessageBox.StandardButton.Yes
+
+
+def allow_replacement(panel, name):
+    button = getattr(panel, 'save_retained_button', getattr(panel, 'save_result_button', None))
+    if getattr(button, '_save_job', None) is not None:
+        return False
+    return not has_unsaved(panel) or confirm_discard(panel, [name])
 
 
 class _SaveAvailability(QObject):
@@ -79,6 +130,11 @@ def start_retained_export(panel, button, folder, value, *, label, settings=None)
         timer.stop()
         try:
             target = future.result()
+            retention = getattr(panel, "retained_run", None)
+            if retention is not None:
+                retention.mark_saved(value)
+            elif getattr(panel, "last_result", None) is value:
+                panel.result_saved = True
             if not getattr(panel, "busy", False):
                 status(f"Saved retained run: {target}")
         except Exception as error:  # noqa: BLE001 - GUI worker boundary
@@ -141,7 +197,8 @@ def wrap_acquisition(original, retention, *, map_mode=False):
         except BaseException as error:
             retention.set({"settings": config, "progress": events, "latest_progress": latest, "status": "failed", "error": repr(error)})
             raise
-        retention.set({"settings": config, "progress": events, "result": result})
+        saved = bool(config.save_results and result.output_directory) if map_mode else result.output_directory is not None
+        retention.set({"settings": config, "progress": events, "result": result}, saved=saved)
         return result
     return acquire
 
@@ -207,11 +264,14 @@ def annealing_layout(window, program, save):
         panel.save_log.toggled.connect(browse.setEnabled)
         browse.setEnabled(panel.save_log.isChecked())
     panel.output_root.setEnabled(panel.save_log.isChecked())
+    seen = None
     def reflect():
+        nonlocal seen
         if program.busy:
             panel.status.setText(program.status.text())
-        if program.last_result is not None:
-            panel.retained_run.set({"settings": program.run_settings, "result": program.last_result})
+        if program.last_result is not None and program.last_result is not seen:
+            seen = program.last_result
+            panel.retained_run.set({"settings": program.run_settings, "result": seen}, saved=program.result_saved)
     program.timer.timeout.connect(reflect)
 
 
@@ -232,7 +292,8 @@ def install_retained_controls(window):
     original = spectrum._handle_acquire_done
     def done(result):
         spectrum.retained_run.set(result)
-        original(result)
+        if original(result):
+            spectrum.retained_run.mark_saved(result)
     spectrum._handle_acquire_done = done
     anneal = window.pages["Annealing"]
     anneal.retained_run = Retention()

@@ -78,6 +78,7 @@ class TaskPanel(QWidget):
         self.batch = None
         self.stop_event = Event()
         self.last_result = None
+        self.result_saved = False
         self.layout_root = QVBoxLayout(self)
         self.layout_root.setContentsMargins(0, 14, 0, 0)
         heading = QLabel(title)
@@ -131,18 +132,23 @@ class TaskPanel(QWidget):
         # Bounded latest status, never touch widgets from a worker.
         self._message = str(text)
 
-    def launch(self, function, owners=None):
+    def launch(self, function, owners=None, *, saved_on_success=False):
         if self.busy or getattr(self.save_result_button, "_save_job", None) is not None:
             return
         self.stop_event = Event()
-        self.last_result = None
-        self.save_result_button.setEnabled(False)
         try:
             if owners:
                 self.batch = Batch(self.workspace._ownership, owners)
             self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="labtools-experiment")
             self.future = self.executor.submit(copy_context().run, function)
+            self.last_result = None
+            self.result_saved = False
+            self._saved_on_success = saved_on_success
+            self.save_result_button.setEnabled(False)
         except BaseException:
+            if self.executor is not None:
+                self.executor.shutdown(wait=True)
+                self.executor = None
             if self.batch is not None:
                 self.batch.release()
                 self.batch = None
@@ -180,6 +186,7 @@ class TaskPanel(QWidget):
             return
         try:
             self.last_result = self.future.result()
+            self.result_saved = self._saved_on_success
             self.drain_display()
             self.completed(self.last_result)
         except asyncio.CancelledError:
@@ -274,11 +281,15 @@ class AnnealProgramPanel(TaskPanel):
     def start(self):
         try:
             program = self.snapshot()
+            from labtools.gui.retained_run_controls import allow_replacement
+
+            if self.busy or not allow_replacement(self.anneal_panel, "Annealing"):
+                return
             self.run_settings = program
             def run():
                 with self.batch.borrow("Annealing"):
                     return run_program(self.workspace, program, stop=self.stop_event, report=self.report, save_output=program.base.save_run_log)
-            self.launch(run, ("Annealing",))
+            self.launch(run, ("Annealing",), saved_on_success=program.base.save_run_log)
         except (ValueError, RuntimeError) as error:
             self.status.setText(str(error))
 
@@ -530,7 +541,7 @@ class CubePanel(MeasurementView, TaskPanel):
             return
         try:
             settings = self.pages["Spectrum"]._snapshot_settings()
-            self._saved_run = (self.last_result, getattr(self, "run_settings", None))
+            self._saved_run = (self.last_result, getattr(self, "run_settings", None), self.result_saved)
             self._dark_only = True
             def capture():
                 with self.batch.borrow("Spectrum"):
@@ -543,7 +554,7 @@ class CubePanel(MeasurementView, TaskPanel):
 
     def _restore_saved_run(self):
         if self._saved_run is not None:
-            self.last_result, self.run_settings = self._saved_run
+            self.last_result, self.run_settings, self.result_saved = self._saved_run
             self.save_result_button.setEnabled(self.last_result is not None)
         self._saved_run = None
         self._dark_only = False
@@ -624,6 +635,10 @@ class CubePanel(MeasurementView, TaskPanel):
             save = self.save_output.isChecked()
             if save and not self.output.text().strip():
                 raise ValueError("Choose a cube output folder or disable saving")
+            from labtools.gui.retained_run_controls import allow_replacement
+
+            if self.busy or not allow_replacement(self, "Hyperspectral"):
+                return
             self.run_settings = config
             def run():
                 with self.batch.borrow("Spectrum"), self.batch.borrow("Intensity map"):
@@ -633,7 +648,7 @@ class CubePanel(MeasurementView, TaskPanel):
                         progress=lambda p: self.report("Capturing one dark for the map" if p.phase == "capturing_dark"
                             else f"Cube: {p.completed_points}/{p.total_points} pixels"))
             self.output_path = Path(self.output.text())
-            self.launch(run, ("Spectrum", "Intensity map"))
+            self.launch(run, ("Spectrum", "Intensity map"), saved_on_success=save)
         except (ValueError, RuntimeError, OSError) as error:
             self.status.setText(str(error))
 
@@ -711,10 +726,14 @@ class SequencePanel(MeasurementView, TaskPanel):
             cube_dark = self.cube_panel.selected_dark(request) if measurement == "Hyperspectral" else None
             cycles, save = self.cycles.value(), self.save_output.isChecked()
             position = (self.spectrum_x.value(), self.spectrum_y.value(), self.spectrum_settle.value()) if measurement == "Spectrum" else None
+            from labtools.gui.retained_run_controls import allow_replacement
+
+            if self.busy or not allow_replacement(self, "Sequences"):
+                return
             self.run_settings = {"program": program, "measurement": measurement, "request": request, "cycles": cycles, "spectrum_position": position}
             output = Path(self.output.text()) if self.output.text().strip() else None
             self.launch(lambda: run_sequence(self.workspace, program, measurement, request, cycles=cycles,
-                output_root=output, save_output=save, stop=self.stop_event, report=self.report, display=self.publish, spectrum_position=position, cube_dark=cube_dark))
+                output_root=output, save_output=save, stop=self.stop_event, report=self.report, display=self.publish, spectrum_position=position, cube_dark=cube_dark), saved_on_success=save)
         except (ValueError, RuntimeError, OSError) as error:
             self.status.setText(str(error))
 
@@ -759,7 +778,14 @@ def combine_annealing(window, program):
     form.insertWidget(1, note)
     original_start = anneal._start
     anneal.start_button.clicked.disconnect()
-    anneal.start_button.clicked.connect(lambda: original_start() if program.mode.currentText() == "Uniform array" else program.start())
+    def start():
+        from labtools.gui.retained_run_controls import allow_replacement
+
+        if program.mode.currentText() != "Uniform array":
+            program.start()
+        elif not program.busy and getattr(anneal, "_thread", None) is None and allow_replacement(anneal, "Annealing"):
+            original_start()
+    anneal.start_button.clicked.connect(start)
     anneal.stop_button.clicked.connect(program.request_stop)
     def reflect():
         if program.busy:

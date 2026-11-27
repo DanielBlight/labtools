@@ -196,6 +196,8 @@ class StagePopup(QWidget):
                 self.status.setText("Ready / " + ("SIMULATION" if self.service.simulated else "USB") +
                                     (" / connected" if result["connected"] else " / disconnected"))
             except Exception as error:  # noqa: BLE001 - GUI boundary reports driver/worker errors and preserves cleanup
+                if not self.service.connected:
+                    self.reflect(self.service.snapshot())
                 self.status.setText(f"Stage command failed: {error}")
             finally:
                 self.future = None
@@ -204,7 +206,7 @@ class StagePopup(QWidget):
         for card in self.cards:
             card.setEnabled(self.service.connected and not reserved)
         self.connect_button.setEnabled(not self.service.connected and not reserved)
-        self.disconnect_button.setEnabled(self.service.connected and not reserved)
+        self.disconnect_button.setEnabled(self.service.device is not None and not reserved)
         self.refresh_button.setEnabled(self.service.connected and not reserved)
         self.stop_button.setEnabled(reserved)
 
@@ -301,6 +303,10 @@ class FocusControls(QWidget):
     def start(self, config):
         if self.panel.map_controller.busy:
             return
+        from labtools.gui.retained_run_controls import allow_replacement
+
+        if not allow_replacement(self.panel, "Intensity map"):
+            return
         if not self.enabled.isChecked():
             self.active_plan = None
             self.run = None
@@ -333,6 +339,8 @@ class FocusControls(QWidget):
             last, _run = run_focus_stack(self.stage, self.token, self.active_plan, config,
                 self.original_acquisition, progress_callback=kwargs.get("progress_callback"),
                 cancel_requested=kwargs.get("cancel_requested"), retain=retain)
+            if _run.get("output_directory") and not _run.get("export_error"):
+                self.panel.retained_run.mark_saved(self.panel.retained_run.get())
             if last is None:
                 from labtools.runtime.focus_stack import empty_map
 

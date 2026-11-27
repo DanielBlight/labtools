@@ -72,7 +72,7 @@ def test_cube_panel_acquires_selectable_spectra_and_releases(window):
     assert panel.last_result is not None, panel.status.text()
     assert panel.last_result.completed_points == 4
     panel.show_pixel(1, 1)
-    assert "X=1, Y=1" in panel.spectrum_axes.get_title()
+    assert panel.spectrum_axes.get_title() == "Selected: X=2 V, Y=2 V"
     assert all(state.owner is None for state in workspace._ownership.status().resources)
 
 

@@ -172,3 +172,44 @@ def test_workspace_close_waits_for_offline_analysis(window):
     finally:
         pending.set_exception(RuntimeError('cancelled test job'))
         spin(app, lambda: workspace._closed)
+
+
+def test_unsaved_map_refuses_replacement_and_close_until_saved(window, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+
+    from labtools.gui.retained_run_controls import has_unsaved
+
+    app, widget, workspace = window
+    panel = widget.pages['Intensity map']
+    panel.save_results.setChecked(False)
+    panel.start_new()
+    spin(app, lambda: not panel.map_controller.busy)
+    original = panel.retained_run.get()
+    assert has_unsaved(panel)
+    prompts = []
+
+    def no(_parent, title, *_args):
+        prompts.append(title)
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, 'question', no)
+    panel.start_new()
+    assert panel.retained_run.get() is original and not panel.map_controller.busy
+    assert not widget.close() and not workspace._closed
+    assert prompts == ['Unsaved results', 'Unsaved results']
+
+    blocker = tmp_path / 'not-a-folder'
+    blocker.write_text('file', encoding='utf-8')
+    save = panel.save_retained_button
+    monkeypatch.setattr(QFileDialog, 'getExistingDirectory', lambda *_args: str(blocker))
+    spin(app, save.isEnabled)
+    save.click()
+    spin(app, lambda: getattr(save, '_save_job', None) is None)
+    assert has_unsaved(panel) and panel.retained_run.get() is original
+    monkeypatch.setattr(QFileDialog, 'getExistingDirectory', lambda *_args: str(tmp_path / 'retry'))
+    save.click()
+    spin(app, lambda: getattr(save, '_save_job', None) is None)
+    assert not has_unsaved(panel)
+    assert list((tmp_path / 'retry').glob('*/run.json'))
+    assert widget.close()
+    assert len(prompts) == 2

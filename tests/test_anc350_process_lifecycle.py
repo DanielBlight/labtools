@@ -52,3 +52,97 @@ def test_disconnect_drops_failed_proxy_and_allows_new_connection():
     finally:
         stage.release(token)
         stage.shutdown()
+
+
+def test_timeout_never_consumes_late_reply_and_cleanup_holds_reservation():
+    import pytest
+
+    from labtools.runtime.sample_stage import (
+        ANC350Process,
+        ANC350SessionLost,
+        SampleStage,
+    )
+
+    class Pipe:
+        def __init__(self):
+            self.sent = []
+
+        closed = False
+        reads = 0
+
+        def send(self, value):
+            self.sent.append(value)
+
+        def poll(self, _timeout):
+            return False
+
+        def recv(self):
+            self.reads += 1
+            return ('result', 'late reply')
+
+        def close(self):
+            self.closed = True
+
+    class Process:
+        alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            assert stage.busy
+            with pytest.raises(RuntimeError, match='reserved'):
+                stage.claim()
+            self.alive = False
+
+        def join(self, _timeout):
+            assert stage.busy
+
+    stage = SampleStage()
+    proxy = ANC350Process.__new__(ANC350Process)
+    proxy._invalid = False
+    proxy._connection = Pipe()
+    proxy._process = Process()
+    proxy._operation_timeout = 0.1
+    stage.device = proxy
+    token = stage.claim()
+    try:
+        with pytest.raises(ANC350SessionLost, match='Outcome unknown'):
+            stage.call(token, 'read')
+        assert stage.device is None and not stage.connected
+        assert proxy.invalid and proxy._connection.closed
+        with pytest.raises(ANC350SessionLost, match='reconnect explicitly'):
+            proxy.get_position(axis=0)
+        assert len(proxy._connection.sent) == 1 and proxy._connection.reads == 0
+    finally:
+        stage.release(token)
+        stage.shutdown()
+
+
+def test_failed_first_readback_closes_connection_before_retry():
+    import pytest
+
+    from labtools.runtime.sample_stage import SampleStage, SimulatedStage
+
+    class Broken(SimulatedStage):
+        closed = False
+
+        def get_position(self, **_kwargs):
+            raise RuntimeError('readback unavailable')
+
+        def close(self):
+            assert stage.busy
+            self.closed = True
+
+    failed = Broken()
+    devices = iter([failed, SimulatedStage()])
+    stage = SampleStage(simulated=True, factory=lambda: next(devices))
+    token = stage.claim()
+    try:
+        with pytest.raises(RuntimeError, match='readback unavailable'):
+            stage.call(token, 'connect')
+        assert failed.closed and not stage.connected
+        assert stage.call(token, 'connect')['connected']
+    finally:
+        stage.release(token)
+        stage.shutdown()

@@ -72,7 +72,6 @@ def _anc350_process(connection):
     device = None
     try:
         from pylablib.devices import Attocube
-
         from pylablib.devices.Attocube.base import AttocubeBackendError
         from usb.core import USBError
 
@@ -101,6 +100,10 @@ def _anc350_process(connection):
         connection.close()
 
 
+class ANC350SessionLost(RuntimeError):
+    """The last command outcome is unknown; this session must not be reused."""
+
+
 class ANC350Process:
     """Fresh process per USB session so Disconnect releases all libusb0 state."""
 
@@ -113,6 +116,7 @@ class ANC350Process:
         self._connection = parent
         self._process = process
         self._operation_timeout = operation_timeout
+        self._invalid = False
         try:
             message = self._receive(startup_timeout, "ANC350 startup")
             if message[0] != "ready":
@@ -136,15 +140,39 @@ class ANC350Process:
         error.add_note("Remote ANC350 process traceback:\n" + remote)
         raise error
 
+    @property
+    def invalid(self):
+        return self._invalid
+
+    @property
+    def worker_alive(self):
+        return self._process.is_alive()
+
     def _call(self, method, *args, **kwargs):
-        if not self._process.is_alive():
-            raise RuntimeError("ANC350 USB process is not running")
-        self._connection.send(("call", method, args, kwargs))
-        message = self._receive(self._operation_timeout, method)
+        if self._invalid:
+            raise ANC350SessionLost("ANC350 session is unusable; reconnect explicitly")
+        try:
+            if not self.worker_alive:
+                raise RuntimeError("ANC350 USB process is not running")
+            self._connection.send(("call", method, args, kwargs))
+            message = self._receive(self._operation_timeout, method)
+            if not isinstance(message, tuple) or not message or not (
+                (message[0] == "result" and len(message) == 2)
+                or (message[0] == "error" and len(message) == 4 and all(isinstance(item, str) for item in message[1:]))
+            ):
+                raise RuntimeError("Unexpected ANC350 process reply")
+            if message[0] == "error" and message[1] in {"AttocubeBackendError", "USBError", "USBTimeoutError", "TimeoutError"}:
+                self._raise_remote(message)
+        except (OSError, EOFError, RuntimeError) as error:
+            self._invalid = True
+            failure = ANC350SessionLost(f"ANC350 {method} lost communication: {error}. Outcome unknown; inspect and reconnect explicitly.")
+            try:
+                self._terminate()
+            except (OSError, RuntimeError) as cleanup:
+                failure.add_note(f"USB process cleanup failed: {cleanup}")
+            raise failure from error
         if message[0] == "error":
             self._raise_remote(message)
-        if message[0] != "result":
-            raise RuntimeError(f"Unexpected ANC350 process reply: {message[0]}")
         return message[1]
 
     def __getattr__(self, name):
@@ -153,21 +181,34 @@ class ANC350Process:
         return lambda *args, **kwargs: self._call(name, *args, **kwargs)
 
     def _terminate(self):
-        if self._process.is_alive():
-            self._process.terminate()
-        self._process.join(5)
-        self._connection.close()
+        self._invalid = True
+        try:
+            if self.worker_alive:
+                self._process.terminate()
+            self._process.join(5)
+            if self.worker_alive:
+                self._process.kill()
+                self._process.join(5)
+            if self.worker_alive:
+                raise RuntimeError("ANC350 USB process did not exit; reconnect blocked")
+        finally:
+            self._connection.close()
 
     def close(self):
-        if self._process.is_alive():
+        if self._invalid:
+            if self.worker_alive:
+                self._terminate()
+            return
+        if self.worker_alive:
             try:
                 self._connection.send(("close",))
                 self._process.join(10)
-            except (BrokenPipeError, EOFError, OSError):
+            except (EOFError, OSError):
                 pass
-        if self._process.is_alive():
+        if self.worker_alive:
             self._terminate()
             raise RuntimeError("ANC350 close timed out; USB process was terminated")
+        self._invalid = True
         self._connection.close()
 
 
@@ -263,7 +304,9 @@ class SampleStage:
 
     @property
     def connected(self):
-        return self.device is not None
+        return self.device is not None and not (
+            isinstance(self.device, ANC350Process) and self.device.invalid
+        )
 
     @property
     def busy(self):
@@ -363,20 +406,49 @@ class SampleStage:
                    "status": list(self.device.get_status(axis=axis)),
                    "limit": self.device.check_limit(axis=axis)} for name, axis in AXES}}
 
+    def _close_device(self):
+        device = self.device
+        if device is None:
+            return
+        try:
+            device.close()
+        finally:
+            # Never open a second native session while a previous worker survives.
+            if not isinstance(device, ANC350Process) or not device.worker_alive:
+                self.device = None
+
     def _run(self, command, axis=1, value=None, cancel=None):
+        try:
+            return self._execute(command, axis, value, cancel)
+        except ANC350SessionLost as error:
+            self.fault = str(error)
+            if isinstance(self.device, ANC350Process) and not self.device.worker_alive:
+                self.device = None
+            raise
+
+    def _execute(self, command, axis, value, cancel):
         if command == "connect":
-            if self.device is None:
-                self.device = self.factory()
-                self.fault = None
-            return self.snapshot()
-        if command == "disconnect":
+            if isinstance(self.device, ANC350Process) and self.device.invalid:
+                if self.device.worker_alive:
+                    raise RuntimeError("Previous ANC350 USB worker is still alive; reconnect blocked")
+                self.device = None
             if self.device is not None:
-                # Drop the parent reference before close. The subprocess proxy
-                # terminates its USB process on a close timeout, so reconnect can
-                # always create a fresh process even if cleanup reports failure.
-                device, self.device = self.device, None
-                device.close()
-                self.fault = None
+                return self.snapshot()
+            self.device = self.factory()
+            try:
+                result = self.snapshot()
+            except Exception as error:
+                self.fault = str(error)
+                try:
+                    self._close_device()
+                except (OSError, RuntimeError) as cleanup:
+                    error.add_note(f"Initial readback cleanup failed: {cleanup}")
+                raise
+            self.fault = None
+            return result
+        if command == "disconnect":
+            self._close_device()
+            self.fault = None
             return self.snapshot()
         if command == "read":
             return self.snapshot()
@@ -421,7 +493,8 @@ class SampleStage:
                         if any(s in status for s in ("sens_err", "sens_disconn", "limit")):
                             raise RuntimeError(f"Stage move stopped: {status}")
                 finally:
-                    self.device.stop(axis=axis)
+                    if self.connected:
+                        self.device.stop(axis=axis)
             else:
                 raise ValueError("Unknown stage command")
             return self.snapshot()

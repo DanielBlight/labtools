@@ -398,6 +398,13 @@ def create_window(workspace):
             self._close_after_cleanup = False
             if "Alignment" in self.pages:
                 self.pages["Alignment"]._workspace_closing = False
+            from labtools.gui.retained_run_controls import confirm_discard, has_unsaved
+
+            unsaved = [name for name, panel in self.pages.items() if name != "Anneal programs" and has_unsaved(panel)]
+            if unsaved and not confirm_discard(self, unsaved, closing=True):
+                self.overview_status.setText("Close cancelled. Save retained results from the listed tabs before closing.")
+                event.ignore()
+                return
             if not self.save_preferences():
                 from PyQt6.QtWidgets import QMessageBox
 
