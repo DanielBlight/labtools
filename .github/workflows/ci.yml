@@ -12,28 +12,21 @@ permissions:
 jobs:
   windows-quality:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          version: "0.13.4"
       - name: Set up Python 3.12
         run: uv python install 3.12
-      - name: Recreate locked development environment
-        run: uv sync --frozen --group dev
-      - name: Ruff
-        run: uv run ruff check src tests
-      - name: Non-hardware tests
-        env:
-          QT_QPA_PLATFORM: offscreen
-          MPLBACKEND: Agg
-        run: uv run pytest -q -ra -m "not hardware"
-      - name: Build distributions
-        run: uv build
-      - name: Upload distributions
+      - name: Test, build, and verify one installed Windows candidate
+        shell: pwsh
+        run: .\scripts\development\validate_release_candidate.ps1
+      - name: Upload the verified release bundle
         uses: actions/upload-artifact@v4
         with:
-          name: labtools-windows-distributions
-          path: dist/*
+          name: labtools-windows-release-candidate
+          path: dist/release-candidate/
           if-no-files-found: error
