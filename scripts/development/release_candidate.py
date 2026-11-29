@@ -126,35 +126,57 @@ def analysis_fit(path):
         session.close()
 
 
+def smoke_stage(message):
+    print(f"[installed-wheel smoke] {message}", file=sys.stderr, flush=True)
+
+
 def qt_smoke(root, expected_version):
+    smoke_stage(f"start: Python {sys.version.split()[0]} at {sys.executable}")
+    smoke_stage('import h5py')
     import h5py
+    smoke_stage('import lmfit')
     import lmfit
+    smoke_stage('import scipy')
     import scipy
+    smoke_stage('import Qt widgets')
     from PyQt6.QtWidgets import QApplication
 
+    smoke_stage('import Labtools workspace')
     import labtools
     from labtools.gui.native_workspace import create_window
     from labtools.simulation.operator_session import SimulatedOperatorSession
 
+    smoke_stage('verify installed wheel provenance')
     dist = distribution('lab-tools')
     require(Path(labtools.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()),
             'Labtools was not imported from the installed environment')
     direct = json.loads(dist.read_text('direct_url.json') or '{}')
     require(dist.version == expected_version and direct.get('url', '').endswith('.whl')
             and 'dir_info' not in direct, 'Expected a direct wheel install, not a source install')
+    smoke_stage('create QApplication')
     app = QApplication([])
+    smoke_stage('enter simulated operator session')
     with SimulatedOperatorSession(root / 'profile' / 'candidate.json', realtime=False,
                                   output_root=root / 'outputs') as workspace:
+        smoke_stage('create workspace window')
         widget = create_window(workspace)
+        smoke_stage('show workspace')
         widget.show()
         app.processEvents()
+        smoke_stage('check visible workspace after events')
         require(widget.isVisible() and widget.analysis_panel is not None
                 and 'Hyperspectral' in widget.pages, 'Simulation workspace/Analysis did not open')
+        smoke_stage('close workspace window')
         require(widget.close(), 'Fresh simulation workspace did not close')
+        smoke_stage('process events after workspace close')
         app.processEvents()
+        smoke_stage('exit simulated operator session')
+    smoke_stage('fit synthetic reference peak')
     report = analysis_fit(root / REFERENCE)
+    smoke_stage('reference peak fit completed')
     report['extras'] = {m.__name__: m.__version__ for m in (h5py, lmfit, scipy)}
     print(json.dumps(report))
+    smoke_stage('JSON emitted; returning from Qt smoke')
 
 
 def retry_rehearsal(root):
@@ -246,8 +268,10 @@ def install(bundle, root, record):
                             cwd=root, env=env, capture=True, timeout=90))
     require(report.get('backend') == 'simulation' and report.get('hardware_opened') is False
             and report.get('native_execution_enabled') is False, 'Simulation is not isolated from hardware')
-    fit = json.loads(run(exe, '-I', runner, '_smoke', root, record['version'],
-                         cwd=root, env=env, capture=True, timeout=90))
+    # Leave stderr attached to the CI log; the captured stdout must be JSON.
+    fit = json.loads(run(exe, '-I', '-X', 'faulthandler', '-u', runner,
+                         '_smoke', root, record['version'], cwd=root, env=env,
+                         capture=True, timeout=90))
     require(payload(bundle, record) == record['sha256'], 'Payload changed during installation')
     smoke = {'installed_cli': 'pass', 'simulation_headless': 'pass', 'qt_workspace': 'pass',
              'reference_analysis': fit, 'python': run(exe, '--version', cwd=root, env=env, capture=True).strip()}
