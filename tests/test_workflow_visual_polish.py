@@ -42,7 +42,7 @@ def test_header_camera_mirror_exact_dimensions_and_style(window):
     assert camera.size() == mirror.size()
 
 
-def test_mirror_compact_centered_actions_and_no_blank_log(window):
+def test_mirror_compact_aligned_actions_and_no_blank_log(window):
     app, widget, workspace = window
     popup = widget.mirror_window
     widget.mirror_button.click()
@@ -52,13 +52,15 @@ def test_mirror_compact_centered_actions_and_no_blank_log(window):
     texts = [label.text() for label in popup.findChildren(QLabel) if label.isVisible()]
     assert 'Commanded voltages, not readback.' in texts
     assert not any('Explicit movement only.' in text for text in texts)
-    row = popup.move_row
-    assert row.itemAt(0).spacerItem() is not None
-    assert row.itemAt(row.count()-1).spacerItem() is not None
-    assert popup.start_button.width() == popup.stop_button.width()
-    start = popup.start_button.mapTo(popup, popup.start_button.rect().topLeft()).x()
-    end = popup.stop_button.mapTo(popup, popup.stop_button.rect().topRight()).x()
-    assert abs((start + end)/2 - popup.width()/2) <= 2
+    start, stop = popup.start_button, popup.stop_button
+    assert start.isVisible() and stop.isVisible()
+    assert start.size() == stop.size()
+    assert start.geometry().left() == stop.geometry().left()
+    for action, voltage in ((start, popup.x), (stop, popup.y)):
+        assert action.parentWidget() is voltage.parentWidget()
+        assert abs(action.geometry().center().y() - voltage.geometry().center().y()) <= 2
+        assert action.geometry().left() > voltage.geometry().right()
+    assert start.geometry().bottom() < stop.geometry().top()
     assert popup.height() <= 360
     assert not hasattr(workspace, '_mirror_last_commanded')
     popup.x.setValue(.1)

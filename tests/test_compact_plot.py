@@ -17,7 +17,7 @@ def test_existing_colourbar_repeated_draw_resize_and_update(size):
     axes = figure.add_subplot(111)
     image = axes.imshow(np.full((2, 2), np.nan), aspect='auto')
     bar = figure.colorbar(image, ax=axes, pad=.03)
-    panel = SimpleNamespace(figure=figure, axes=axes, colourbar=bar)
+    panel = SimpleNamespace(figure=figure, axes=axes, colourbar=bar, canvas=canvas)
     bar.ax.get_subplotspec().get_gridspec().set_height_ratios([0, 1, 0])
     figure.set_layout_engine('constrained')
     identities = tuple(map(id, figure.axes))
@@ -38,7 +38,7 @@ def test_spectrum_draw_without_layout_solver():
     canvas = FigureCanvasAgg(figure)
     axes = figure.add_subplot(111)
     axes.plot([600, 700, 800], [1, 3, 2])
-    repair_plot_geometry(SimpleNamespace(figure=figure, ax=axes))
+    repair_plot_geometry(SimpleNamespace(figure=figure, ax=axes, canvas=canvas))
     canvas.draw()
     assert len(axes.lines) == 1
 

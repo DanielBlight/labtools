@@ -55,7 +55,9 @@ def test_simulated_workspace_all_workflows_and_camera(tmp_path, monkeypatch):
             app.processEvents()
             assert [window.tabs.tabText(i) for i in range(window.tabs.count())] == [
                 "Workspace", "Intensity map", "Spectrum", "Annealing", "Hyperspectral", "Sequences", "Laser",
+                "Analysis",
             ]
+            assert window.tabs.widget(window.tabs.count() - 1) is window.analysis_panel
             assert "SIMULATION" in window.windowTitle()
             assert mapping.simulation_mode.isChecked() and not mapping.simulation_mode.isEnabled()
             assert window.camera_window.source.count() == 1

@@ -52,7 +52,9 @@ def test_three_workflow_window_roundtrip_and_anneal_cleanup(tmp_path, monkeypatc
         try:
             window.show()
             app.processEvents()
-            assert window.tabs.count() == 5
+            assert window.tabs.count() == 6
+            assert window.tabs.tabText(5) == "Analysis"
+            assert window.tabs.widget(5) is window.analysis_panel
             mapping, spectrum, anneal = (window.pages[name] for name in ("Intensity map", "Spectrum", "Annealing"))
             mapping.x_points.setValue(13)
             spectrum.exposure_box.setValue(.7)
