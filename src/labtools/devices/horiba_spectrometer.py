@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import ClassVar, Self
 
 import numpy as np
@@ -17,6 +18,30 @@ from labtools.processing.spectrum import CombineMode, combine_frames
 # CCD indices in device_manager.charge_coupled_devices
 CCD_SYMPHONY = 0
 CCD_SYNCERITY = 1
+
+
+def _payload_structure(value, depth=0):
+    """Describe SDK containers, never their sample values."""
+    if isinstance(value, np.ndarray):
+        return {"shape": list(value.shape), "dtype": str(value.dtype)}
+    if depth >= 8:
+        return type(value).__name__
+    if isinstance(value, dict):
+        return {key: _payload_structure(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        size = len(value)
+        if all(isinstance(item, (list, tuple)) for item in value) and size:
+            lengths = [len(item) for item in value]
+            if all(not item or not isinstance(item[0], (dict, list, tuple)) for item in value):
+                return ({"shape": [size, lengths[0]]} if len(set(lengths)) == 1
+                        else {"length": size, "row_lengths": lengths[:1024], "omitted": max(0, size - 1024)})
+        summary = {"length": size}
+        if any(isinstance(item, (dict, list, tuple, np.ndarray)) for item in value):
+            summary["items"] = [_payload_structure(item, depth + 1) for item in value[:256]]
+            if size > 256:
+                summary["omitted"] = size - 256
+        return summary
+    return type(value).__name__
 
 
 class HoribaSpectrometer:
@@ -677,22 +702,69 @@ class HoribaSpectrometer:
         if roi["y_size"] < 2:
             raise ValueError("Detector image requires a multi-row CCD")
         await self.ccd.set_x_axis_conversion_type(XAxisConversionType.NONE)
-        await self.set_roi(**(roi | {"x_bin": 1, "y_bin": 1}))
+        request = {"roi_index": 1, "x_origin": 0, "y_origin": 0} | roi | {"x_bin": 1, "y_bin": 1}
+        await self.set_roi(**request)
+        self._alignment_image_roi = request
 
     async def get_detector_image(self, *, open_shutter: bool = True) -> np.ndarray:
         """Return the SDK's detector rows without flattening or reshaping spectra."""
-        roi = await self._acquire_roi(open_shutter)
-        frame = np.asarray(roi["yData"], dtype=float)
+        raw = await self._acquire_data(open_shutter)
         expected = (self._preset["roi"]["y_size"], self._preset["roi"]["x_size"])
-        if frame.shape != expected or not np.isfinite(frame).all():
-            raise RuntimeError(f"Expected a finite HORIBA detector image {expected}; received {frame.shape}.")
-        return frame
+        acquisitions = raw.get("acquisition") if isinstance(raw, dict) else None
+        if (isinstance(acquisitions, (list, tuple)) and len(acquisitions) == 1
+                and isinstance(acquisitions[0], dict)):
+            rois = acquisitions[0].get("roi")
+        else:
+            rois = None
+        candidates = []
+        if isinstance(rois, (list, tuple)):
+            for roi in rois:
+                if not isinstance(roi, dict) or "yData" not in roi:
+                    continue
+                try:
+                    frame = np.asarray(roi["yData"], dtype=float)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if frame.shape == expected:
+                    candidates.append(frame)
+        # ICL can return a binned spectrum and the full image in one acquisition.
+        # Do not assume the image is first (or second), or choose between two images.
+        if len(candidates) == 1 and np.isfinite(candidates[0]).all():
+            return candidates[0]
+        await self._log_detector_image_diagnostic(raw, expected, open_shutter)
+        raise RuntimeError(
+            f"Expected one finite HORIBA detector image {expected} in a single acquisition; "
+            f"found {len(candidates)} shape match(es). See HORIBA_IMAGE_DIAGNOSTIC in the console log."
+        )
 
-    async def _acquire_roi(self, open_shutter: bool):
+    async def _log_detector_image_diagnostic(self, raw, expected, open_shutter):
+        # Read-only SDK query on failure. Never retry the exposure or dump raw samples.
+        try:
+            config = await self.ccd.get_configuration()
+            geometry = {key: config[key] for key in ("deviceType", "chipWidth", "chipHeight") if key in config}
+            config_report = {"geometry": geometry, "structure": _payload_structure(config)}
+        except Exception as error:  # noqa: BLE001 - preserve the original image failure
+            config_report = {"read_error": type(error).__name__}
+        report = {
+            "expected_shape": expected,
+            "requested": {
+                "acquisition_format": "SPECTRA_IMAGE", "roi_count": 1, "acquisition_count": 1,
+                "x_axis_conversion": "NONE", "roi": getattr(self, "_alignment_image_roi", None),
+                "open_shutter": open_shutter,
+            },
+            "ccd_configuration": config_report,
+            "sdk_payload": _payload_structure(raw),
+        }
+        logger.error("HORIBA_IMAGE_DIAGNOSTIC {}", json.dumps(report))
+
+    async def _acquire_data(self, open_shutter: bool):
         await self.ccd.acquisition_start(open_shutter=open_shutter)
         await asyncio.sleep(self._exposure_time + 0.005)
         await self._wait_for_ccd(poll_interval=0.002)
-        raw = await self.ccd.get_acquisition_data()
+        return await self.ccd.get_acquisition_data()
+
+    async def _acquire_roi(self, open_shutter: bool):
+        raw = await self._acquire_data(open_shutter)
         return raw["acquisition"][0]["roi"][0]
 
     async def _acquire_single(

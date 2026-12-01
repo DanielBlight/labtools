@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import sys
 from enum import Enum
 from pathlib import Path
@@ -489,12 +490,14 @@ def test_backend_preserves_operation_primary_when_disconnect_fails(cleanup_kind)
     run(scenario())
 
 
-def test_detector_image_keeps_sdk_rows_and_spectrum_readout_stays_one_dimensional(wrapper):
+def test_detector_image_keeps_sdk_rows_and_spectrum_readout_stays_one_dimensional(wrapper, monkeypatch):
     cls, _, _ = wrapper
     spec = cls(preset="syncerity")
     calls = []
     image = np.arange(256 * 1024).reshape(256, 1024)
-    payload = {"xData": list(range(1024)), "yData": image.tolist()}
+    payload = {"xData": list(range(1024)), "yData": [image[0].tolist()]}
+    image_roi = {"xData": list(range(1024)), "yData": image.tolist()}
+    roi_entries = [payload, image_roi]
 
     async def record_roi(**kwargs):
         calls.append(("roi", kwargs))
@@ -509,11 +512,19 @@ def test_detector_image_keeps_sdk_rows_and_spectrum_readout_stays_one_dimensiona
         return False
 
     async def data():
-        return {"acquisition": [{"roi": [payload]}]}
+        return {"acquisition": [{"roi": roi_entries}]}
 
+    async def config():
+        calls.append(("configuration",))
+        return {"chipWidth": 1024, "chipHeight": 256, "serialNumber": "private-serial"}
+
+    reports = []
+    module_logger = spec.get_detector_image.__func__.__globals__["logger"]
+    monkeypatch.setattr(module_logger, "error", lambda fmt, data: reports.append((fmt, data)))
     spec.ccd = SimpleNamespace(
         acquisition_start=start, get_acquisition_busy=idle, get_acquisition_data=data,
         set_region_of_interest=record_roi, set_x_axis_conversion_type=record_conversion,
+        get_configuration=config,
     )
     spec._exposure_time = 0.1
     run(spec.configure_alignment_image())
@@ -522,9 +533,31 @@ def test_detector_image_keeps_sdk_rows_and_spectrum_readout_stays_one_dimensiona
     frame = run(spec.get_detector_image(open_shutter=False))
     np.testing.assert_array_equal(frame, image)
     assert calls[-1] == ("shutter", False)
-    payload["yData"] = [image[0].tolist()]
+    roi_entries.reverse()
+    np.testing.assert_array_equal(run(spec.get_detector_image(open_shutter=False)), image)
+    assert reports == []
+    roi_entries[:] = [payload, {"imageData": [[987654321] * 2] * 3}]
     with pytest.raises(RuntimeError, match="detector image"):
         run(spec.get_detector_image())
+    assert len(reports) == 1 and reports[0][0].startswith("HORIBA_IMAGE_DIAGNOSTIC")
+    assert "987654321" not in reports[0][1] and "private-serial" not in reports[0][1]
+    diagnostic = json.loads(reports[0][1])
+    assert diagnostic["ccd_configuration"]["geometry"] == {"chipWidth": 1024, "chipHeight": 256}
+    assert diagnostic["requested"]["roi"]["y_bin"] == 1
+    rois = diagnostic["sdk_payload"]["acquisition"]["items"][0]["roi"]
+    assert rois["length"] == 2
+    assert rois["items"][0]["yData"]["shape"] == [1, 1024]
+    assert rois["items"][1]["imageData"]["shape"] == [3, 2]
+    assert calls.count(("shutter", True)) == 1
+    roi_entries[:] = [image_roi, image_roi]
+    with pytest.raises(RuntimeError, match="found 2 shape match"):
+        run(spec.get_detector_image())
+    nonfinite = image.astype(float)
+    nonfinite[0, 0] = np.nan
+    roi_entries[:] = [payload, {"yData": nonfinite}]
+    with pytest.raises(RuntimeError, match="found 1 shape match"):
+        run(spec.get_detector_image())
+    roi_entries[:] = [payload, image_roi]
     x, y = run(spec._acquire_single())
     np.testing.assert_array_equal(x, np.arange(1024))
     np.testing.assert_array_equal(y, image[0])
