@@ -119,3 +119,60 @@ def test_detector_preset_exposure_minima():
         preset="symphony",
         exposure_s=0.1,
     ).validate_detector(symphony)
+
+
+def test_real_image_alignment_shares_worker_and_next_spectrum_reconfigures(settings):
+    from dataclasses import replace
+    from functools import partial
+
+    from labtools.acquisition.alignment_spectrum import AlignmentImageResult
+    from labtools.runtime.spectrum_backend import open_real_alignment
+
+    events = []
+
+    class Spectrometer:
+        def __init__(self, preset):
+            assert preset == "syncerity"
+
+        async def connect(self):
+            events.append("connect")
+
+        async def configure(self, **kwargs):
+            events.append(("configure", kwargs))
+
+        async def set_wavelength(self, value):
+            return value
+
+        async def configure_alignment_image(self):
+            events.append("unbin")
+
+        async def get_detector_image(self, *, open_shutter=True):
+            events.append(("shutter", open_shutter))
+            return np.full((2, 4), 9 if open_shutter else 1)
+
+        async def get_spectrum(self, **kwargs):
+            events.append("spectrum")
+            return np.array([3, 4]), np.array([7, 8])
+
+        async def disconnect(self):
+            events.append("disconnect")
+
+    worker = SpectrumWorker(SpectrumService(
+        lambda s: None, partial(open_real_alignment, spectrometer_factory=Spectrometer),
+    ), backend="real")
+    try:
+        image = replace(settings, preview_mode="image", slit_width_mm=0.25, subtract_dark=True)
+        result = worker.acquire_alignment(image).result(3)
+        assert isinstance(result, AlignmentImageResult)
+        np.testing.assert_array_equal(result.intensity, np.full((2, 4), 8))
+        assert not result.intensity.flags.writeable
+        assert events[1][1]["entrance_slit_width_mm"] == 0.25
+        assert events[2:] == ["unbin", ("shutter", False), ("shutter", True), "disconnect"]
+        spectrum = worker.acquire_alignment(settings).result(3)
+        np.testing.assert_array_equal(spectrum.intensity, [7, 8])
+        assert events[-4] == "connect"
+        assert events[-3][1]["roi"] is None
+        assert "entrance_slit_width_mm" not in events[-3][1]
+        assert events[-2:] == ["spectrum", "disconnect"]
+    finally:
+        worker.close()

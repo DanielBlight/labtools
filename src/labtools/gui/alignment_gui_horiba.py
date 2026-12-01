@@ -93,6 +93,13 @@ class HoribaAlignmentWindow(QMainWindow):
         self.preset_combo.addItems(["syncerity", "symphony"])
         self.centre_box = self._number(0, 2200, 690, 3, " nm")
         self.exposure_box = self._number(0.001, 1000, 0.1, 3, " s")
+        self.slit_box = self._number(0, 10, 0, 3, " mm")
+        self.slit_box.setSpecialValueText("Unchanged")
+        self.slit_box.setSingleStep(0.05)
+        self.slit_box.setToolTip("Set and verify entrance Slit A on Start; does not edit Spectrum settings.")
+        self.preview_combo = QComboBox()
+        self.preview_combo.addItem("Spectrum", "spectrum")
+        self.preview_combo.addItem("Detector image", "image")
         self.dark_checkbox = QCheckBox()
         self.gain_combo = QComboBox()
         self.speed_combo = QComboBox()
@@ -100,6 +107,8 @@ class HoribaAlignmentWindow(QMainWindow):
             ("Detector preset", self.preset_combo),
             ("Centre wavelength", self.centre_box),
             ("Exposure", self.exposure_box),
+            ("Entrance slit width", self.slit_box),
+            ("Preview", self.preview_combo),
             ("Dark subtraction", self.dark_checkbox),
             ("Gain", self.gain_combo),
             ("Readout speed", self.speed_combo),
@@ -123,6 +132,7 @@ class HoribaAlignmentWindow(QMainWindow):
         self.axes.set_xlabel("Wavelength (nm)")
         self.axes.set_ylabel("Intensity (counts)")
         (self.line,) = self.axes.plot([], [], linewidth=1.2, color="#0b6fa4")
+        self._image_artist = None
         self.canvas = FigureCanvas(self.figure)
         plot.addWidget(NavigationToolbar(self.canvas, self))
         plot.addWidget(self.canvas, 1)
@@ -158,6 +168,11 @@ class HoribaAlignmentWindow(QMainWindow):
                 combo.addItem(label, token)
             combo.setCurrentIndex(max(0, combo.findData(options[default])))
         self.exposure_box.setMinimum(float(options["minimum_exposure_s"]))
+        has_image = self.preset_combo.currentText() == "syncerity"
+        if not has_image:
+            self.preview_combo.setCurrentIndex(0)
+        self.preview_combo.model().item(1).setEnabled(has_image)
+        self.preview_combo.setToolTip("Detector image requires the multi-row Syncerity preset.")
 
     def _snapshot_settings(self):
         settings = AlignmentSettings(
@@ -169,6 +184,8 @@ class HoribaAlignmentWindow(QMainWindow):
             int(self.gain_combo.currentData()),
             int(self.speed_combo.currentData()),
             self._backend,
+            slit_width_mm=self.slit_box.value() or None,
+            preview_mode=self.preview_combo.currentData(),
         )
         settings.validate_detector(self._options_provider(settings.preset))
         return settings
@@ -246,11 +263,34 @@ class HoribaAlignmentWindow(QMainWindow):
     def _display_frame(self, result):
         first_frame = self._latest is None
         self._latest = result
+        identity = "dark-subtracted" if result.dark_subtracted else "raw"
+        if result.settings.preview_mode == "image":
+            if self._image_artist is None:
+                self.axes.clear()
+                self._image_artist = self.axes.imshow(
+                    result.intensity, origin="lower", aspect="auto", interpolation="nearest",
+                )
+                self.axes.set(xlabel="Detector column (pixel)", ylabel="Detector row (pixel)")
+            else:
+                self._image_artist.set_data(result.intensity)
+            if self.autoscale.isChecked() or first_frame:
+                low, high = float(np.min(result.intensity)), float(np.max(result.intensity))
+                self._image_artist.set_clim(low, high if high > low else low + 1)
+            mode = "Simulated detector image" if self._backend == "simulation" else "Detector image"
+            self.axes.set_title(f"{mode} | {identity} counts | centre {result.actual_centre_nm:.3f} nm")
+            rows, cols = result.intensity.shape
+            self.metrics.setText(f"Frame {self._sequence} | {cols} x {rows} px | peak {np.max(result.intensity):.6g} counts")
+            self.canvas.draw_idle()
+            return
+        if self._image_artist is not None:
+            self.axes.clear()
+            self._image_artist = None
+            self.axes.set_xlabel("Wavelength (nm)")
+            (self.line,) = self.axes.plot([], [], linewidth=1.2, color="#0b6fa4")
         self.line.set_data(result.wavelength_nm, result.intensity)
         if self.autoscale.isChecked() or first_frame:
             self.axes.relim()
             self.axes.autoscale_view()
-        identity = "dark-subtracted" if result.dark_subtracted else "raw"
         self.axes.set_ylabel(f"Intensity ({identity} counts)")
         self.axes.set_title(
             f"{result.settings.preset.title()} | centre {result.actual_centre_nm:.3f} nm"

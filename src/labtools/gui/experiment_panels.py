@@ -6,12 +6,13 @@ from contextvars import copy_context
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Lock
+from weakref import WeakMethod
 from zipfile import BadZipFile
 
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -307,11 +308,23 @@ def output_card(layout, output, browse, save=None):
     return card
 
 
+class _MeasurementCanvas(FigureCanvasQTAgg):
+    def keyPressEvent(self, event):
+        navigate = self.navigate_pixel()
+        if navigate is not None and navigate(event):
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class MeasurementView:
     def install_plot(self):
         self.figure = Figure(layout="constrained")
         self.map_axes, self.spectrum_axes = self.figure.subplots(1, 2)
-        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas = _MeasurementCanvas(self.figure)
+        self.canvas.navigate_pixel = WeakMethod(self._navigate_pixel)
+        self._pixel_keys_armed = False
+        self.canvas.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.plot_toolbar = NavigationToolbar2QT(self.canvas, self)
         self.results.insertWidget(0, self.plot_toolbar)
         self.results.insertWidget(1, self.canvas, 1)
@@ -438,7 +451,32 @@ class MeasurementView:
         self._draw_cube_spectrum()
         self.canvas.draw_idle()
 
+    def _navigate_pixel(self, event):
+        steps = {Qt.Key.Key_Left: (0, -1), Qt.Key.Key_Right: (0, 1),
+                 Qt.Key.Key_Down: (-1, 0), Qt.Key.Key_Up: (1, 0)}
+        step = steps.get(event.key())
+        selected = self._selected_cube_pixel
+        if (step is None or event.modifiers() != Qt.KeyboardModifier.NoModifier
+                or not self._pixel_keys_armed or not self.canvas.hasFocus()
+                or selected is None or self.plot_toolbar.mode):
+            return False
+        dy, dx = step
+        y, x = selected
+        if (dy and len(self._cube_y) < 2) or (dx and len(self._cube_x) < 2):
+            return True
+        x0, x1 = self.map_axes.get_xlim()
+        y0, y1 = self.map_axes.get_ylim()
+        if dx and (x1 - x0) * (self._cube_x[-1] - self._cube_x[0]) < 0:
+            dx = -dx
+        if dy and (y1 - y0) * (self._cube_y[-1] - self._cube_y[0]) < 0:
+            dy = -dy
+        new_y, new_x = y + dy, x + dx
+        if 0 <= new_y < len(self._cube_y) and 0 <= new_x < len(self._cube_x):
+            self.show_pixel(new_y, new_x)
+        return True
+
     def select_pixel(self, event):
+        self._pixel_keys_armed = False
         if self._live_cube is None and self._cube_result is None:
             return
         if (event.inaxes is not self.map_axes or event.xdata is None or event.ydata is None
@@ -446,7 +484,10 @@ class MeasurementView:
             return
         y = int(np.argmin(np.abs(self._cube_y - event.ydata)))
         x = int(np.argmin(np.abs(self._cube_x - event.xdata)))
-        self.show_pixel(y, x)
+        if self._spectrum_at(y, x) is not None:
+            self.show_pixel(y, x)
+            self._pixel_keys_armed = True
+            self.canvas.setFocus(Qt.FocusReason.MouseFocusReason)
 
 
 class CubePanel(MeasurementView, TaskPanel):

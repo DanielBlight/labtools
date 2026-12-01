@@ -73,3 +73,16 @@ def test_data_only_no_qt_or_native_import(monkeypatch, tmp_path):
 def test_example_loads():
     p = Path("examples/measurements/recipes/spectrum_simulation.json")
     assert load_recipe(p).request.settings.configuration_id == "toy-scene-v1"
+
+
+def test_legacy_alignment_recipe_defaults_to_spectrum_and_unchanged_slit(tmp_path):
+    from labtools.acquisition.alignment_spectrum import AlignmentSettings
+    from labtools.measurements import AlignmentRequest
+
+    recipe = MeasurementRecipe("alignment", AlignmentRequest(AlignmentSettings("legacy")))
+    data = recipe_to_data(recipe)
+    settings = data["recipe"]["settings"]
+    del settings["slit_width_mm"], settings["preview_mode"]
+    path = tmp_path / "alignment.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert load_recipe(path) == recipe

@@ -671,17 +671,35 @@ class HoribaSpectrometer:
 
         return x_data, combine_frames(frames, mode, k_sigma)
 
+    async def configure_alignment_image(self) -> None:
+        roi = dict(self._preset["roi"])
+        if roi["y_size"] < 2:
+            raise ValueError("Detector image requires a multi-row CCD")
+        await self.ccd.set_x_axis_conversion_type(XAxisConversionType.NONE)
+        await self.set_roi(**(roi | {"x_bin": 1, "y_bin": 1}))
+
+    async def get_detector_image(self, *, open_shutter: bool = True) -> np.ndarray:
+        """Return the SDK's detector rows without flattening or reshaping spectra."""
+        roi = await self._acquire_roi(open_shutter)
+        frame = np.asarray(roi["yData"], dtype=float)
+        expected = (self._preset["roi"]["y_size"], self._preset["roi"]["x_size"])
+        if frame.shape != expected or not np.isfinite(frame).all():
+            raise RuntimeError(f"Expected a finite HORIBA detector image {expected}; received {frame.shape}.")
+        return frame
+
+    async def _acquire_roi(self, open_shutter: bool):
+        await self.ccd.acquisition_start(open_shutter=open_shutter)
+        await asyncio.sleep(self._exposure_time + 0.005)
+        await self._wait_for_ccd(poll_interval=0.002)
+        raw = await self.ccd.get_acquisition_data()
+        return raw["acquisition"][0]["roi"][0]
+
     async def _acquire_single(
         self,
         open_shutter: bool = True,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Acquire one frame and return matching NumPy arrays."""
-        await self.ccd.acquisition_start(open_shutter=open_shutter)
-        await asyncio.sleep(self._exposure_time + 0.005)
-        await self._wait_for_ccd(poll_interval=0.002)
-
-        raw = await self.ccd.get_acquisition_data()
-        roi = raw["acquisition"][0]["roi"][0]
+        roi = await self._acquire_roi(open_shutter)
         x_data = np.asarray(roi["xData"], dtype=float)
         y_data = np.asarray(roi["yData"][0], dtype=float)
 

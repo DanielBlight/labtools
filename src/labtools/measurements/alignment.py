@@ -6,7 +6,11 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from labtools.acquisition.alignment_spectrum import AlignmentResult, AlignmentSettings
+from labtools.acquisition.alignment_spectrum import (
+    AlignmentImageResult,
+    AlignmentResult,
+    AlignmentSettings,
+)
 
 from .spectrum import MeasurementProvenance, Progress, SpectrumRuntime
 
@@ -24,7 +28,7 @@ class AlignmentRequest:
 
 @dataclass(frozen=True)
 class AlignmentMeasurement:
-    result: AlignmentResult
+    result: AlignmentResult | AlignmentImageResult
     provenance: MeasurementProvenance
 
 

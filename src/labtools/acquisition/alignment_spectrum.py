@@ -21,6 +21,8 @@ class AlignmentSettings:
     gain: int = 2
     speed: int = 0
     backend: str = "real"
+    slit_width_mm: float | None = None
+    preview_mode: str = "spectrum"
 
     def validate(self) -> None:
         if (
@@ -32,6 +34,13 @@ class AlignmentSettings:
             raise ValueError("Select syncerity or symphony")
         if self.backend not in {"real", "simulation"}:
             raise ValueError("backend must be real or simulation")
+        if self.preview_mode not in ("spectrum", "image"):
+            raise ValueError("Select spectrum or detector image")
+        if self.preview_mode == "image" and self.preset != "syncerity":
+            raise ValueError("Detector image requires the multi-row Syncerity preset")
+        slit = self.slit_width_mm
+        if slit is not None and (type(slit) not in (float, int) or not 0.001 <= slit <= 10):
+            raise ValueError("Entrance slit width must be between 0.001 and 10 mm")
         for name in ("centre_nm", "exposure_s"):
             value = getattr(self, name)
             if type(value) not in (int, float) or not math.isfinite(value):
@@ -82,3 +91,33 @@ class AlignmentResult:
         object.__setattr__(self, "wavelength_nm", x)
         object.__setattr__(self, "intensity", y)
         object.__setattr__(self, "raw_intensity", raw)
+
+
+@dataclass(frozen=True)
+class AlignmentImageResult:
+    settings: AlignmentSettings
+    intensity: np.ndarray
+    raw_intensity: np.ndarray
+    actual_centre_nm: float
+    dark_subtracted: bool
+
+    def __post_init__(self) -> None:
+        self.settings.validate()
+        if self.settings.preview_mode != "image" or not math.isfinite(self.actual_centre_nm):
+            raise ValueError("Invalid detector image settings or centre readback")
+        for name in ("intensity", "raw_intensity"):
+            data = np.array(getattr(self, name), dtype=float, copy=True)
+            if data.ndim != 2 or min(data.shape) < 2 or not np.isfinite(data).all():
+                raise ValueError("Expected a finite multi-row detector image")
+            data.setflags(write=False)
+            object.__setattr__(self, name, data)
+        if self.intensity.shape != self.raw_intensity.shape:
+            raise ValueError("Detector image shapes differ")
+
+
+def alignment_frame(settings, capture, centre):
+    if settings.preview_mode == "image":
+        corrected, raw = capture
+        return AlignmentImageResult(settings, corrected, raw, centre, settings.subtract_dark)
+    wavelength, corrected, raw = capture
+    return AlignmentResult(settings, wavelength, corrected, raw, centre, settings.subtract_dark)

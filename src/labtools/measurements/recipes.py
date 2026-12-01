@@ -161,11 +161,12 @@ def load_recipe(path: str | Path) -> MeasurementRecipe:
     elif kind == "alignment":
         if set(body) != {"settings", "owner"}:
             raise ValueError("Recipe fields must match exactly")
+        settings = body["settings"]
+        if isinstance(settings, dict):
+            # Older alignment recipes predate the optional preview controls.
+            settings = {"slit_width_mm": None, "preview_mode": "spectrum", **settings}
         result = MeasurementRecipe(
-            kind,
-            AlignmentRequest(
-                _strict(AlignmentSettings, body["settings"]), body["owner"]
-            ),
+            kind, AlignmentRequest(_strict(AlignmentSettings, settings), body["owner"]),
         )
     elif kind == "hyperspectral":
         if set(body) != {"config", "owner", "output_path", "dark_record_path"}:

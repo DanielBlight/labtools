@@ -7,7 +7,9 @@ from pathlib import Path
 from labtools.acquisition.alignment_spectrum import AlignmentSettings
 from labtools.runtime.unified_inputs import _overlay, validate_display
 
-ALIGNMENT_FIELDS = ("preset", "centre_nm", "exposure_s", "subtract_dark", "gain", "speed")
+ALIGNMENT_FIELDS = (
+    "preset", "centre_nm", "exposure_s", "subtract_dark", "gain", "speed", "slit_width_mm", "preview_mode",
+)
 
 
 def alignment_defaults(workspace):

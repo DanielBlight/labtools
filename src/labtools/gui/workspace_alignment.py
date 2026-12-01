@@ -55,7 +55,8 @@ class WorkspaceAlignmentPanel(HoribaAlignmentWindow):
         self.setup_group = add_card(content, "Continuous acquisition", [
             ("Detector", self.preset_combo), ("Centre wavelength (nm)", self.centre_box),
             ("Exposure", self.exposure_box), ("Gain", self.gain_combo),
-            ("Readout", self.speed_combo), (None, self.dark_checkbox),
+            ("Readout", self.speed_combo), ("Entrance slit width", self.slit_box),
+            ("Preview", self.preview_combo), (None, self.dark_checkbox),
         ])
         note = QLabel("One connection per Start. Stop before changing acquisition settings.")
         note.setWordWrap(True)

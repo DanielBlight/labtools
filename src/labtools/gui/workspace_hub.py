@@ -41,6 +41,8 @@ def apply_alignment(panel, settings):
     panel.gain_combo.setCurrentIndex(panel.gain_combo.findData(settings.gain))
     panel.speed_combo.setCurrentIndex(panel.speed_combo.findData(settings.speed))
     panel.dark_checkbox.setChecked(settings.subtract_dark)
+    panel.slit_box.setValue(settings.slit_width_mm or 0)
+    panel.preview_combo.setCurrentIndex(panel.preview_combo.findData(settings.preview_mode))
 
 
 class WorkspaceHub(QWidget):

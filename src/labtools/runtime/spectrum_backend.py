@@ -137,18 +137,27 @@ async def open_real_alignment(settings, *, spectrometer_factory=None):
     try:
         spec = spectrometer_factory(preset=settings.preset)
         await spec.connect()
+        slit = ({"entrance_slit_width_mm": settings.slit_width_mm}
+                if settings.slit_width_mm is not None else {})
         await spec.configure(
             gain=settings.gain,
             speed=settings.speed,
             exposure_time=settings.exposure_s,
             roi=None,
+            **slit,
         )
         actual = float(await spec.set_wavelength(settings.centre_nm))
+        if settings.preview_mode == "image":
+            await spec.configure_alignment_image()
 
         class Backend:
             actual_centre_nm = actual
 
             async def capture(self, subtract_dark):
+                if settings.preview_mode == "image":
+                    dark = await spec.get_detector_image(open_shutter=False) if subtract_dark else None
+                    raw = await spec.get_detector_image()
+                    return raw - dark if dark is not None else raw.copy(), raw
                 dark_x = dark_y = None
                 if subtract_dark:
                     dark_x, dark_y = await spec.get_dark_spectrum(

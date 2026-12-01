@@ -175,7 +175,7 @@ class SpectrumService:
         ``publish_frame`` runs on the worker thread and must not touch Qt. Settings
         are frozen for this run. Cancellation never interrupts a native SDK call.
         """
-        from labtools.acquisition.alignment_spectrum import AlignmentResult
+        from labtools.acquisition.alignment_spectrum import alignment_frame
 
         settings.validate()
         if self._alignment_backend_factory is None:
@@ -184,12 +184,9 @@ class SpectrumService:
         async with self._alignment_backend_factory(settings) as backend:
             while True:
                 self._cancel(cancel_requested)
-                wavelength, corrected, raw = await backend.capture(settings.subtract_dark)
+                capture = await backend.capture(settings.subtract_dark)
                 self._cancel(cancel_requested)
-                publish_frame(AlignmentResult(
-                    settings, wavelength, corrected, raw,
-                    backend.actual_centre_nm, settings.subtract_dark,
-                ))
+                publish_frame(alignment_frame(settings, capture, backend.actual_centre_nm))
                 if settings.backend == "simulation":
                     # A zero-delay synthetic capture otherwise spins flat out on
                     # the worker thread and competes with Qt for Python execution.
@@ -213,23 +210,16 @@ class SpectrumService:
         cancel_requested: Callable[[], bool] | None = None,
     ):
         """Acquire one immutable alignment frame through the service boundary."""
-        from labtools.acquisition.alignment_spectrum import AlignmentResult
+        from labtools.acquisition.alignment_spectrum import alignment_frame
 
         settings.validate()
         if self._alignment_backend_factory is None:
             raise RuntimeError("Alignment is unavailable for this service")
         self._cancel(cancel_requested)
         async with self._alignment_backend_factory(settings) as backend:
-            wavelength, corrected, raw = await backend.capture(settings.subtract_dark)
+            capture = await backend.capture(settings.subtract_dark)
             self._cancel(cancel_requested)
-            return AlignmentResult(
-                settings,
-                wavelength,
-                corrected,
-                raw,
-                backend.actual_centre_nm,
-                settings.subtract_dark,
-            )
+            return alignment_frame(settings, capture, backend.actual_centre_nm)
 
     async def test_connection(
         self,

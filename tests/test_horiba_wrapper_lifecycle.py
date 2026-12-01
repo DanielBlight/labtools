@@ -23,6 +23,7 @@ class Value(Enum):
     SPECTRA_IMAGE = 20
     MILLISECONDS = 30
     FROM_ICL_SETTINGS_INI = 40
+    NONE = 41
 
 
 class FakeSDK:
@@ -486,3 +487,44 @@ def test_backend_preserves_operation_primary_when_disconnect_fails(cleanup_kind)
         assert primary._labtools_cleanup_failed is True
 
     run(scenario())
+
+
+def test_detector_image_keeps_sdk_rows_and_spectrum_readout_stays_one_dimensional(wrapper):
+    cls, _, _ = wrapper
+    spec = cls(preset="syncerity")
+    calls = []
+    image = np.arange(256 * 1024).reshape(256, 1024)
+    payload = {"xData": list(range(1024)), "yData": image.tolist()}
+
+    async def record_roi(**kwargs):
+        calls.append(("roi", kwargs))
+
+    async def record_conversion(value):
+        calls.append(("conversion", value))
+
+    async def start(*, open_shutter):
+        calls.append(("shutter", open_shutter))
+
+    async def idle():
+        return False
+
+    async def data():
+        return {"acquisition": [{"roi": [payload]}]}
+
+    spec.ccd = SimpleNamespace(
+        acquisition_start=start, get_acquisition_busy=idle, get_acquisition_data=data,
+        set_region_of_interest=record_roi, set_x_axis_conversion_type=record_conversion,
+    )
+    spec._exposure_time = 0.1
+    run(spec.configure_alignment_image())
+    assert calls[0] == ("conversion", Value.NONE)
+    assert calls[1][1]["x_bin"] == calls[1][1]["y_bin"] == 1
+    frame = run(spec.get_detector_image(open_shutter=False))
+    np.testing.assert_array_equal(frame, image)
+    assert calls[-1] == ("shutter", False)
+    payload["yData"] = [image[0].tolist()]
+    with pytest.raises(RuntimeError, match="detector image"):
+        run(spec.get_detector_image())
+    x, y = run(spec._acquire_single())
+    np.testing.assert_array_equal(x, np.arange(1024))
+    np.testing.assert_array_equal(y, image[0])

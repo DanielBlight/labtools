@@ -3,10 +3,13 @@
 import shutil
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("PyQt6.QtWidgets", exc_type=ImportError)
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QFormLayout, QMessageBox
 
 from labtools.gui.native_workspace import create_window
@@ -150,3 +153,35 @@ def test_workspace_settings_roundtrip_includes_new_tabs(window, tmp_path):
     assert program.first_dwell.value() == 0.01
     assert sequence.cycles.value() == 3
     assert cube.dark.currentText() == "per_frame"
+
+
+def test_cube_arrows_follow_display_without_skipping_unacquired_pixels(window, monkeypatch):
+    app, widget, workspace = window
+    panel = widget.pages["Hyperspectral"]
+    widget.tabs.setCurrentWidget(panel)
+    widget.activateWindow()
+    app.processEvents()
+    panel.start()
+    spin(app, lambda: not panel.busy)
+    panel.select_pixel(SimpleNamespace(inaxes=panel.map_axes, xdata=panel._cube_x[0],
+                                       ydata=panel._cube_y[0], button=1))
+    app.processEvents()
+    assert panel.canvas.hasFocus()
+    QTest.keyClick(panel.canvas, Qt.Key.Key_Left)
+    assert panel._selected_cube_pixel == (0, 0)
+    QTest.keyClick(panel.canvas, Qt.Key.Key_Right)
+    assert panel._selected_cube_pixel == (0, 1)
+    assert panel._pixel_marker.get_xdata()[0] == panel._cube_x[1]
+    acquire = panel._spectrum_at
+    monkeypatch.setattr(panel, "_spectrum_at", lambda y, x: None if (y, x) == (1, 1) else acquire(y, x))
+    QTest.keyClick(panel.canvas, Qt.Key.Key_Up)
+    assert panel._selected_cube_pixel == (0, 1)
+    panel.map_axes.invert_xaxis()
+    QTest.keyClick(panel.canvas, Qt.Key.Key_Right)
+    assert panel._selected_cube_pixel == (0, 0)
+    QTest.keyClick(panel.canvas, Qt.Key.Key_Up)
+    assert panel._selected_cube_pixel == (1, 0)
+    panel.x_points.setFocus()
+    QTest.keyClick(panel.x_points, Qt.Key.Key_Up)
+    assert panel._selected_cube_pixel == (1, 0)
+    assert all(state.owner is None for state in workspace._ownership.status().resources)

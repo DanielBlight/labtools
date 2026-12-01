@@ -56,6 +56,11 @@ async def open_simulated_alignment(settings):
         actual_centre_nm = float(settings.centre_nm)
 
         async def capture(self, subtract_dark):
+            if settings.preview_mode == "image":
+                # Explicit synthetic detector scene, never used by the real adapter.
+                y, x = np.ogrid[-1:1:64j, -1:1:128j]
+                raw = 10 + 900 * np.exp(-((x / 0.35) ** 2 + (y / 0.18) ** 2))
+                return raw - 10 if subtract_dark else raw.copy(), raw
             x = np.linspace(settings.centre_nm - 5.0, settings.centre_nm + 5.0, 64)
             raw = 100.0 + 900.0 * np.exp(-0.5 * ((x - settings.centre_nm) / 0.8) ** 2)
             dark = np.full_like(raw, 10.0)

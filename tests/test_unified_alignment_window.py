@@ -173,11 +173,27 @@ def test_simulated_unified_alignment_never_imports_native(tmp_path, monkeypatch)
     try:
         widget.show()
         alignment = widget.pages["Alignment"]
+        spectrum = widget.pages["Spectrum"]
+        settings = spectrum._snapshot_settings()
+        alignment.slit_box.setValue(0.25)
+        alignment.preview_combo.setCurrentIndex(alignment.preview_combo.findData("image"))
         alignment.start_alignment()
         spin(app, lambda: alignment._sequence >= 2)
-        widget.stop_all()
+        assert alignment._latest.settings.slit_width_mm == 0.25
+        assert alignment._image_artist.get_array().shape == (64, 128)
+        assert "Simulated detector image" in alignment.axes.get_title()
+        alignment.close()
         spin(app, lambda: not widget.any_busy())
         assert workspace._operator_spectrum.worker.status().state == "available"
+        assert spectrum._snapshot_settings() == settings
+        results, errors = [], []
+        spectrum._start_operation(
+            lambda: workspace.acquire_spectrum(settings), results.append, errors.append,
+            "Simulated spectrum after alignment image",
+        )
+        spin(app, lambda: not spectrum._async_tasks)
+        assert len(results) == 1 and not errors
+        assert results[0].intensity.ndim == 1 and spectrum._workspace_lease is None
     finally:
         widget.stop_all()
         spin(app, lambda: not widget.any_busy())
