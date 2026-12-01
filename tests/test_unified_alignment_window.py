@@ -182,6 +182,15 @@ def test_simulated_unified_alignment_never_imports_native(tmp_path, monkeypatch)
         assert alignment._latest.settings.slit_width_mm == 0.25
         assert alignment._image_artist.get_array().shape == (64, 128)
         assert "Simulated detector image" in alignment.axes.get_title()
+        assert spectrum._snapshot_settings() == settings
+        alignment._begin_row_drag(SimpleNamespace(inaxes=alignment.axes, ydata=110.0, button=1))
+        alignment._end_row_drag(SimpleNamespace(inaxes=alignment.axes, ydata=141.0, button=1))
+        assert spectrum._snapshot_settings() == settings  # Drag only stages a candidate strip.
+        assert alignment.copy_roi.isEnabled()
+        alignment.copy_roi.click()
+        settings = spectrum._snapshot_settings()
+        assert (settings.first_row, settings.row_count) == (110, 32)
+        assert alignment._image_artist.get_array().shape == (64, 128)
         alignment.close()
         spin(app, lambda: not widget.any_busy())
         assert workspace._operator_spectrum.worker.status().state == "available"

@@ -63,6 +63,8 @@ class MeasurementRecipe:
 
 
 def _strict(cls, data: Any):
+    if cls is SpectrumSettings:
+        return cls.from_record(data)
     if not isinstance(data, dict) or set(data) != {f.name for f in fields(cls)}:
         raise ValueError(f"{cls.__name__} fields must match exactly")
     return cls(**data)

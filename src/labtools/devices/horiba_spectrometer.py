@@ -543,6 +543,7 @@ class HoribaSpectrometer:
             x_bin=x_bin,
             y_bin=y_bin,
         )
+        self._expected_binned_columns = x_size // x_bin if x_bin > 1 else None
 
     async def reset(self) -> None:
         """Abort any stuck acquisition and restart the CCD."""
@@ -701,7 +702,11 @@ class HoribaSpectrometer:
         """Acquire one frame and return matching NumPy arrays."""
         roi = await self._acquire_roi(open_shutter)
         x_data = np.asarray(roi["xData"], dtype=float)
-        y_data = np.asarray(roi["yData"][0], dtype=float)
+        rows = roi["yData"]
+        y_data = np.asarray(rows[0], dtype=float)
+        expected = getattr(self, "_expected_binned_columns", None)
+        if expected is not None and (len(rows) != 1 or y_data.size != expected):
+            raise RuntimeError(f"HORIBA did not return one spectrum with {expected} binned columns.")
 
         if x_data.ndim != 1 or y_data.ndim != 1:
             raise RuntimeError(

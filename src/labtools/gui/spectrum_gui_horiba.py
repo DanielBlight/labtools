@@ -19,7 +19,7 @@ from loguru import logger
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
-from PyQt6.QtCore import Qt, QThread
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -48,7 +48,7 @@ from labtools.acquisition.spectrum_service import (
     SpectrumResult,
     SpectrumService,
 )
-from labtools.config.spectrum import SpectrumSettings
+from labtools.config.spectrum import DETECTOR_SHAPES, X_BIN_FACTORS, SpectrumSettings
 from labtools.gui.async_runner import AsyncTaskRunner
 from labtools.gui.operator_ui import ResponsiveSplitter
 from labtools.io.spectrum_records import (
@@ -56,6 +56,7 @@ from labtools.io.spectrum_records import (
     save_dark_record,
     save_spectrum_result,
 )
+from labtools.processing.spectral_binning import bin_spectral_samples
 from labtools.runtime.lazy_devices import LazyITC4000 as ITC4000
 from labtools.runtime.spectrum_backend import create_spectrum_service
 
@@ -79,6 +80,8 @@ DEFAULT_OUTPUT_DIRECTORY = Path.cwd() / "spectra"
 
 class HoribaRangeWindow(QMainWindow):
     """Main window for stitched spectra, reusable darks, and laser control."""
+
+    readout_changed = pyqtSignal()
 
     def __init__(
         self,
@@ -407,6 +410,26 @@ class HoribaRangeWindow(QMainWindow):
         self.slit_width_box.setToolTip("Set and verify monochromator entrance Slit A.")
         advanced_form.addRow("Entrance slit width", self.slit_width_box)
 
+        self.row_mode = QComboBox()
+        self.row_mode.addItems(["Full detector", "Custom strip"])
+        self.first_row_box = QSpinBox()
+        self.row_count_box = QSpinBox()
+        self.row_count_box.setRange(1, 256)
+        self.x_bin_mode = QComboBox()
+        for label, token in (("None", "none"), ("Detector (irreversible)", "detector"),
+                             ("Software (retain full data)", "software")):
+            self.x_bin_mode.addItem(label, token)
+        self.x_bin_factor = QComboBox()
+        for factor in X_BIN_FACTORS[1:]:
+            self.x_bin_factor.addItem(f"{factor}x", factor)
+        self.readout_label = QLabel()
+        self.readout_label.setWordWrap(True)
+        for label, control in (("Detector rows", self.row_mode), ("First row (zero-based)", self.first_row_box),
+                               ("Number of rows", self.row_count_box), ("X binning", self.x_bin_mode),
+                               ("X bin factor", self.x_bin_factor), ("", self.readout_label)):
+            advanced_form.addRow(label, control)
+        self.x_bin_mode.setToolTip("Software bins the displayed stitched spectrum; saved data stay full resolution.")
+        self.overlap_box.setToolTip("Overlap passed to the HORIBA range planner; check overlap in detector-binned mode.")
         advanced_layout.addWidget(self.advanced_content)
         self.advanced_content.setVisible(False)
         root.addWidget(self.advanced_group)
@@ -545,6 +568,9 @@ class HoribaRangeWindow(QMainWindow):
                 else widget.currentIndexChanged
             )
             signal.connect(self._update_background_controls)
+        for control in (self.row_mode, self.first_row_box, self.row_count_box, self.x_bin_mode, self.x_bin_factor):
+            signal = control.valueChanged if isinstance(control, QSpinBox) else control.currentIndexChanged
+            signal.connect(self._readout_edited)
         self.advanced_group.toggled.connect(self._update_background_controls)
         self.background_timing.currentIndexChanged.connect(
             self._update_background_controls
@@ -606,6 +632,7 @@ class HoribaRangeWindow(QMainWindow):
         if self.exposure_box.value() < options["minimum_exposure_s"]:
             self.exposure_box.setValue(options["minimum_exposure_s"])
         self._update_advanced_controls()
+        self.readout_changed.emit()
 
     def _update_advanced_controls(self) -> None:
         """Expand advanced controls only while the group is checked."""
@@ -617,6 +644,52 @@ class HoribaRangeWindow(QMainWindow):
         self.speed_combo.setEnabled(enabled)
         self.overlap_box.setEnabled(enabled)
         self.slit_width_box.setEnabled(enabled)
+        height = DETECTOR_SHAPES[self.preset_combo.currentText()][0]
+        if height == 1:
+            self.row_mode.setCurrentIndex(0)
+        self.first_row_box.setMaximum(height - 1)
+        self.row_count_box.setMaximum(height - self.first_row_box.value())
+        custom = self.row_mode.currentIndex() == 1
+        enabled = not self._spectrometer_busy
+        self.row_mode.setEnabled(enabled and height > 1)
+        self.first_row_box.setEnabled(enabled and custom)
+        self.row_count_box.setEnabled(enabled and custom)
+        self.x_bin_mode.setEnabled(enabled)
+        self.x_bin_factor.setEnabled(enabled and self.x_bin_mode.currentData() != "none")
+        self.readout_label.setText(self.readout_summary())
+
+    def detector_rows(self):
+        if self.row_mode.currentIndex() == 1 and self.preset_combo.currentText() != "symphony":
+            return self.first_row_box.value(), self.row_count_box.value()
+        return 0, 0
+
+    def readout_summary(self):
+        height = DETECTOR_SHAPES[self.preset_combo.currentText()][0]
+        start, count = self.detector_rows()
+        mode = self.x_bin_mode.currentData()
+        rows = (f"Rows {start}-{start + count - 1} of 0-{height - 1} ({count} rows)" if count
+                else f"Full detector ({height} {'row' if height == 1 else 'rows'})")
+        return rows + (f" | X {self.x_bin_factor.currentData()}x {mode}" if mode != "none" else " | X unbinned")
+
+    def _readout_edited(self, *_):
+        self._update_advanced_controls()
+        self._update_background_controls()
+        self.readout_changed.emit()
+
+    def apply_detector_rows(self, first_row, count):
+        height = DETECTOR_SHAPES[self.preset_combo.currentText()][0]
+        if first_row == 0 and count == height:
+            count = 0
+        self.first_row_box.setValue(first_row)
+        self.row_count_box.setMaximum(height - first_row)
+        self.row_count_box.setValue(count or self.row_count_box.maximum())
+        self.row_mode.setCurrentIndex(int(bool(count)))
+
+    def apply_readout(self, settings):
+        self.apply_detector_rows(settings.first_row, settings.row_count)
+        self.x_bin_mode.setCurrentIndex(self.x_bin_mode.findData(settings.x_bin_mode))
+        if settings.x_bin_factor != 1:
+            self.x_bin_factor.setCurrentIndex(self.x_bin_factor.findData(settings.x_bin_factor))
 
     def _selected_detector_settings(self) -> tuple[int, int]:
         """Return preset defaults or explicit advanced overrides."""
@@ -679,7 +752,11 @@ class HoribaRangeWindow(QMainWindow):
         """Read all acquisition inputs on the UI thread, never inside a worker."""
         start, end = self._normalised_range()
         gain, speed = self._selected_detector_settings()
+        first_row, row_count = self.detector_rows()
+        x_mode = self.x_bin_mode.currentData()
         settings = SpectrumSettings(
+            first_row=first_row, row_count=row_count, x_bin_mode=x_mode,
+            x_bin_factor=1 if x_mode == "none" else self.x_bin_factor.currentData(),
             configuration_id=self._configuration_id,
             preset=self.preset_combo.currentText(),
             exposure_s=float(self.exposure_box.value()),
@@ -865,7 +942,8 @@ class HoribaRangeWindow(QMainWindow):
 
     def _handle_acquire_done(self, result: SpectrumResult) -> Path | None:
         self.latest_result = result
-        x_data, y_data = result.wavelength_nm, result.intensity
+        factor = result.settings.software_bin
+        x_data, y_data = bin_spectral_samples(result.wavelength_nm, result.intensity, factor)
         self.ax.clear()
         identity = "Raw" if result.dark_mode == "none" else "Dark-corrected"
         self.ax.plot(x_data, y_data, color="#0b6fa4", linewidth=1.35, label=identity)
@@ -886,6 +964,7 @@ class HoribaRangeWindow(QMainWindow):
         self.plot_meta.setText(
             ("SYNTHETIC | " if synthetic else "")
             + f"{x_data[0]:.2f}-{x_data[-1]:.2f} nm | {len(x_data)} points | {identity}"
+            + (f" | software {factor}x; full data retained" if factor > 1 else "")
         )
         try:
             saved = self._maybe_save_result(result)

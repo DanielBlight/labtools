@@ -70,11 +70,19 @@ def test_program_preview_and_single_point_run(window):
 def test_cube_panel_acquires_selectable_spectra_and_releases(window):
     app, widget, workspace = window
     panel = widget.pages["Hyperspectral"]
+    spectrum = widget.pages["Spectrum"]
+    spectrum.apply_detector_rows(100, 32)
+    spectrum.x_bin_mode.setCurrentIndex(spectrum.x_bin_mode.findData("software"))
+    spectrum.x_bin_factor.setCurrentIndex(spectrum.x_bin_factor.findData(4))
+    assert "Rows 100-131" in panel.spectrum_summary.text()
     panel.start()
     spin(app, lambda: not panel.busy)
     assert panel.last_result is not None, panel.status.text()
     assert panel.last_result.completed_points == 4
+    assert panel.last_result.intensity.shape[-1] == 64
+    assert panel.last_result.provenance.first_row == 100
     panel.show_pixel(1, 1)
+    assert len(panel.spectrum_axes.lines[0].get_xdata()) == 16
     assert panel.spectrum_axes.get_title() == "Selected: X=2 V, Y=2 V"
     assert all(state.owner is None for state in workspace._ownership.status().resources)
 

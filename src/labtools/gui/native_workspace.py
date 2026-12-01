@@ -164,7 +164,9 @@ def create_window(workspace):
                 if runtime is not None:
                     from labtools.gui.workspace_alignment import WorkspaceAlignmentPanel
 
-                    self.pages["Alignment"] = WorkspaceAlignmentPanel(workspace=workspace, runtime=runtime)
+                    self.pages["Alignment"] = WorkspaceAlignmentPanel(
+                        workspace=workspace, runtime=runtime, spectrum=self.pages["Spectrum"],
+                    )
                 for name, page in self.pages.items():
                     if name == "Alignment":
                         page.setParent(self, Qt.WindowType.Window)

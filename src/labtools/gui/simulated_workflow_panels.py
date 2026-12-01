@@ -71,6 +71,7 @@ class SimulatedSpectrumPanel(OwnedSpectrumPanel):
         self.gain_combo.setCurrentIndex(self.gain_combo.findData(settings.gain))
         self.speed_combo.setCurrentIndex(self.speed_combo.findData(settings.speed))
         self.mode_combo.setCurrentText(settings.combine_mode)
+        self.apply_readout(settings)
         self.laser_group.setEnabled(False)
         self.laser_group.hide()
         self.laser_light.setText("SIMULATED optical path; no physical laser")

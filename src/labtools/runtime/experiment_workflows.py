@@ -149,6 +149,7 @@ class LiveCubeSpectra:
     def __init__(self, config):
         self.x_v = np.linspace(config.x_start_v, config.x_stop_v, config.x_points)
         self.y_v = np.linspace(config.y_start_v, config.y_stop_v, config.y_points)
+        self.software_bin = config.spectrum.software_bin
         self._spectra = {}
         self._lock = Lock()
 

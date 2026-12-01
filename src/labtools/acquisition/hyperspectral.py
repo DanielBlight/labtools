@@ -72,6 +72,11 @@ class HyperspectralProvenance:
     reusable_dark_stage: str | None = None
     combine_mode: str | None = None
     n_frames: int | None = None
+    detector_preset: str | None = None
+    first_row: int = 0
+    row_count: int = 0
+    x_bin_mode: str = "none"
+    x_bin_factor: int = 1
 
 
 @dataclass(frozen=True)
@@ -280,6 +285,11 @@ class HyperspectralService:
                 reusable_dark_stage=("pre_stitch" if dark.segments else "post_stitch") if dark is not None else None,
                 combine_mode=config.spectrum.combine_mode,
                 n_frames=config.spectrum.n_frames,
+                detector_preset=config.spectrum.preset,
+                first_row=config.spectrum.first_row,
+                row_count=config.spectrum.detector_roi()["y_size"],
+                x_bin_mode=config.spectrum.x_bin_mode,
+                x_bin_factor=config.spectrum.x_bin_factor,
             )
 
         def result(

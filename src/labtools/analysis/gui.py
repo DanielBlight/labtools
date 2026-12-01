@@ -55,6 +55,7 @@ LABELS = {
     'low_nm': 'Lower wavelength (nm)', 'high_nm': 'Upper wavelength (nm)',
     'pixel_x': 'Pixel X index', 'pixel_y': 'Pixel Y index',
     'normalise': 'Normalisation', 'baseline': 'Baseline subtraction',
+    'spectral_bin': 'Software bin (1, 2, 4, 8 or 16)',
     'background_roi': 'Background ROI: X min, X max, Y min, Y max (V)',
     'fit_model': 'Peak model', 'fit_peaks': 'Number of peaks (1–4)',
     'fit_centres': 'Initial centres (nm, comma-separated)',
@@ -431,7 +432,7 @@ class AnalysisPanel(QWidget):
             'cube_view': 'cube' in descendants, 'variant': has_spectrum,
             'low_nm': has_spectrum, 'high_nm': has_spectrum,
             'pixel_x': kind == 'cube', 'pixel_y': kind == 'cube',
-            'normalise': has_spectrum, 'baseline': has_spectrum,
+            'normalise': has_spectrum, 'baseline': has_spectrum, 'spectral_bin': has_spectrum,
             'background_roi': 'cube' in descendants,
             'fit_model': has_spectrum, 'fit_peaks': has_spectrum,
             'fit_centres': has_spectrum, 'fit_component': has_spectrum,
@@ -458,7 +459,7 @@ class AnalysisPanel(QWidget):
                 value = control.currentData() if name == 'reference_key' else control.currentText()
             else:
                 text = control.text().strip()
-                if name in {'channel', 'pixel_x', 'pixel_y', 'dpi', 'fit_peaks', 'fit_component'}:
+                if name in {'channel', 'pixel_x', 'pixel_y', 'dpi', 'fit_peaks', 'fit_component', 'spectral_bin'}:
                     try:
                         value = int(text)
                     except ValueError as error:

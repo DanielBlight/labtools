@@ -104,6 +104,7 @@ class NativeSpectrumPanel(OwnedSpectrumPanel):
         self.slit_width_box.setValue(settings.slit_width_mm)
         self.overlap_box.setValue(settings.overlap_pixels)
         self.mode_combo.setCurrentText(settings.combine_mode)
+        self.apply_readout(settings)
         self.frames_box.setValue(settings.n_frames)
         self.laser_group.setEnabled(False)
         self.laser_group.hide()

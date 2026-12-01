@@ -528,3 +528,29 @@ def test_detector_image_keeps_sdk_rows_and_spectrum_readout_stays_one_dimensiona
     x, y = run(spec._acquire_single())
     np.testing.assert_array_equal(x, np.arange(1024))
     np.testing.assert_array_equal(y, image[0])
+
+
+def test_detector_x_bin_refuses_unbinned_or_mismatched_sdk_data(wrapper):
+    cls, _, _ = wrapper
+    spec = cls(preset="syncerity")
+    readout = {"xData": list(range(256)), "yData": [[1.] * 256]}
+    requested = []
+
+    async def set_roi(**kwargs):
+        requested.append(kwargs)
+
+    async def acquire_roi(open_shutter):
+        return readout
+
+    spec.ccd = SimpleNamespace(set_region_of_interest=set_roi)
+    spec._acquire_roi = acquire_roi
+    run(spec.set_roi(x_size=1024, x_bin=4, y_origin=110, y_size=32, y_bin=32))
+    assert requested[0]["x_bin"] == 4 and requested[0]["y_origin"] == 110
+    x, y = run(spec._acquire_single())
+    assert x.shape == y.shape == (256,)
+    readout["xData"] = list(range(1024))
+    with pytest.raises(RuntimeError, match="different shapes"):
+        run(spec._acquire_single())
+    readout["yData"] = [[1.] * 1024]
+    with pytest.raises(RuntimeError, match="256 binned columns"):
+        run(spec._acquire_single())

@@ -26,7 +26,7 @@ MAP_FIELDS = (
 )
 SPECTRUM_FIELDS = (
     "preset", "exposure_s", "gain", "speed", "slit_width_mm", "start_nm", "end_nm",
-    "overlap_pixels", "n_frames", "combine_mode",
+    "overlap_pixels", "n_frames", "combine_mode", "first_row", "row_count", "x_bin_mode", "x_bin_factor",
 )
 ANNEAL_FIELDS = (
     "x_start_v", "x_stop_v", "x_points", "y_start_v", "y_stop_v", "y_points", "passes",

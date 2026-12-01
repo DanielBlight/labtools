@@ -23,6 +23,11 @@ async def open_simulated_range(
     signal = settings.exposure_s * (
         100 + 1000 * np.exp(-0.5 * ((x - center) / width) ** 2)
     )
+    if settings.x_bin_mode == "detector":
+        from labtools.processing.spectral_binning import bin_spectral_samples
+
+        _, dark = bin_spectral_samples(x, dark, settings.x_bin_factor)
+        x, signal = bin_spectral_samples(x, signal, settings.x_bin_factor)
     closed = False
 
     class Backend:

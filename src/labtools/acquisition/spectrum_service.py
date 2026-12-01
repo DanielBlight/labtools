@@ -59,7 +59,7 @@ class DarkRecord:
 
     def validate_for(self, settings: SpectrumSettings) -> None:
         settings.validate()
-        if self.settings != settings:
+        if self.settings.acquisition_settings() != settings.acquisition_settings():
             raise ValueError(
                 "Stored dark settings differ; recapture the dark. No exposure scaling is performed."
             )

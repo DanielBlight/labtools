@@ -4,6 +4,9 @@ from dataclasses import asdict, dataclass, fields
 
 import numpy as np
 
+from labtools.config.spectrum import X_BIN_FACTORS
+from labtools.processing.spectral_binning import bin_spectral_samples
+
 from .models import AnalysisError
 
 # Same calibration as visualisation.intensity_map, kept independent of GUI imports.
@@ -23,6 +26,7 @@ class PlotState:
     pixel_y: int = 0
     normalise: str = 'none'
     baseline: str = 'none'
+    spectral_bin: int = 1
     background_roi: str = ''
     fit_model: str = 'Gaussian'
     fit_peaks: int = 1
@@ -73,6 +77,8 @@ class PlotState:
         for name in ('channel', 'pixel_x', 'pixel_y', 'dpi'):
             if type(getattr(self, name)) is not int:
                 raise AnalysisError(f'{name} must be an integer')
+        if type(self.spectral_bin) is not int or self.spectral_bin not in X_BIN_FACTORS:
+            raise AnalysisError('Spectrum bin factor must be 1, 2, 4, 8 or 16')
         if self.channel < -1 or self.pixel_x < 0 or self.pixel_y < 0 or not 72 <= self.dpi <= 1200:
             raise AnalysisError('Invalid channel, pixel or export DPI')
         for name in ('fit', 'residuals', 'log', 'common'):
@@ -322,6 +328,10 @@ def spectrum_values(node, state, *, background=None):
         if endpoints[0] == endpoints[1]:
             raise AnalysisError('Linear baseline needs two finite samples')
         y -= np.interp(x, np.sort(x[endpoints]), y[endpoints][np.argsort(x[endpoints])])
+    x, y = bin_spectral_samples(x, y, state.spectral_bin)
+    finite = np.isfinite(y)
+    if not finite.any():
+        raise AnalysisError('Binned spectrum contains no finite data')
     if state.normalise != 'none':
         if state.normalise == 'maximum':
             divisor = np.max(np.abs(y[finite]))

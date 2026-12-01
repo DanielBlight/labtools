@@ -41,6 +41,7 @@ from labtools.gui.workspace_studio import (
     two_column_fields,
 )
 from labtools.io.spectrum_records import load_dark_record, save_dark_record
+from labtools.processing.spectral_binning import bin_spectral_samples
 from labtools.runtime.experiment_workflows import (
     capture_cube_dark,
     run_cube,
@@ -392,8 +393,9 @@ class MeasurementView:
         else:
             self.spectrum_axes = self.map_axes = self.figure.add_subplot(111)
             if kind in {"spectrum", "dark"}:
-                self.spectrum_axes.plot(value.wavelength_nm, value.intensity)
-                title = "Latest spectrum"
+                factor = value.settings.software_bin if kind == "spectrum" else 1
+                self.spectrum_axes.plot(*bin_spectral_samples(value.wavelength_nm, value.intensity, factor))
+                title = "Latest spectrum" + (f" (software {factor}x)" if factor > 1 else "")
                 if kind == "dark":
                     title = f"Closed-shutter dark ({value.settings.n_frames} frames / {value.settings.combine_mode})"
                 self.spectrum_axes.set(xlabel="Wavelength (nm)", ylabel="Intensity", title=title)
@@ -433,7 +435,12 @@ class MeasurementView:
             return
         xv, yv = self._cube_x[x], self._cube_y[y]
         self._pixel_marker.set_data([xv], [yv])
-        self.spectrum_axes.plot(*data)
+        factor = (self._live_cube.software_bin if self._live_cube is not None else
+                  self._cube_result.provenance.x_bin_factor
+                  if self._cube_result.provenance.x_bin_mode == "software" else 1)
+        self.spectrum_axes.plot(*bin_spectral_samples(*data, factor))
+        if factor > 1:
+            self.spectrum_axes.set_ylabel(f"Intensity (software {factor}x; full data retained)")
         label = "Selected" if self._selected_cube_pixel is not None else "Latest"
         self.spectrum_axes.set_title(f"{label}: X={xv:.4g} V, Y={yv:.4g} V")
 
@@ -531,6 +538,9 @@ class CubePanel(MeasurementView, TaskPanel):
             dark_grid.addWidget(button, index // 2, index % 2)
         self.spectrum_summary = QLabel("Uses the Spectrum tab settings when you start")
         self.spectrum_summary.setWordWrap(True)
+        spectrum = self.pages["Spectrum"]
+        spectrum.readout_changed.connect(self._refresh_readout_summary)
+        self._refresh_readout_summary()
         add_card(self.controls, "Spectrum", [(None, self.spectrum_summary), ("Dark mode", self.dark),
             (None, self.dark_status), (None, dark_actions)])
         self.output = QLineEdit(str(Path.home() / "Labtools" / "Hyperspectral"))
@@ -642,6 +652,10 @@ class CubePanel(MeasurementView, TaskPanel):
             except (ValueError, OSError) as error:
                 self.status.setText(str(error))
 
+    def _refresh_readout_summary(self):
+        if not self.busy:
+            self.spectrum_summary.setText("From Spectrum at Start: " + self.pages["Spectrum"].readout_summary())
+
     def view_dark(self):
         if self.dark_record is None or self.busy:
             return
@@ -670,7 +684,8 @@ class CubePanel(MeasurementView, TaskPanel):
             settings = config.spectrum
             self.spectrum_summary.setText(
                 f"Run: {settings.start_nm:g}–{settings.end_nm:g} nm | {settings.exposure_s:g} s | "
-                f"{settings.n_frames} frame(s), {settings.combine_mode} | dark: {config.dark_mode}"
+                f"{settings.n_frames} frame(s), {settings.combine_mode} | dark: {config.dark_mode}\n"
+                + settings.readout_summary()
             )
             self.latest_pixel_button.setText("Follow latest spectrum")
             save = self.save_output.isChecked()

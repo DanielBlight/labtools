@@ -346,6 +346,11 @@ def spectrum_view(panel):
     panel._studio_override = override
     add_card(form_layout, 'Detector settings', [(None, override), ('Gain', panel.gain_combo),
         ('Readout', panel.speed_combo), ('Stitch overlap', panel.overlap_box), ('Entrance slit', panel.slit_width_box)])
+    add_card(form_layout, 'Detector ROI and binning', [
+        ('Detector rows', panel.row_mode), ('First row (zero-based)', panel.first_row_box),
+        ('Number of rows', panel.row_count_box), ('X binning', panel.x_bin_mode),
+        ('X bin factor', panel.x_bin_factor), (None, panel.readout_label),
+    ])
     panel._update_advanced_controls()
     add_card(form_layout, 'Dark correction', [(None, panel.use_background), ('Source', panel.background_mode),
         ('Timing', panel.background_timing), (None, panel.capture_dark_button),

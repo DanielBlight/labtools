@@ -121,6 +121,17 @@ def test_cube_selected_spectrum_and_incomplete(examples, session):
         spectrum_values(node, PlotState(pixel_x=8, pixel_y=6))
 
 
+
+def test_software_binning_of_loaded_cube_pixel_keeps_source(examples, session):
+    node = session.load(examples / 'hyperspectral')
+    original_x, original_y = spectrum_values(node, PlotState(pixel_x=2, pixel_y=3))
+    state = PlotState(pixel_x=2, pixel_y=3, spectral_bin=4)
+    x, y = spectrum_values(node, PlotState.from_dict(state.to_dict()))
+    assert len(x) == 41 and x[-1] == original_x[-1] and y[-1] == original_y[-1]
+    np.testing.assert_allclose(y[:-1], original_y[:-1].reshape(-1, 4).sum(axis=1))
+    np.testing.assert_array_equal(original_y, node.arrays['intensity'][3, 2])
+
+
 @pytest.mark.parametrize('normalise', ['none', 'maximum', 'area'])
 @pytest.mark.parametrize('baseline', ['none', 'minimum', 'linear'])
 def test_processing_does_not_mutate_source(examples, session, normalise, baseline):

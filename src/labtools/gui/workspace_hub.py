@@ -214,6 +214,7 @@ class WorkspaceHub(QWidget):
         mapping._apply_config(data["map"])
         settings = data["spectrum"]
         spectrum.preset_combo.setCurrentText(settings.preset)
+        spectrum.apply_readout(settings)
         spectrum._update_preset_controls()
         for name, value in (("start_wl", settings.start_nm), ("end_wl", settings.end_nm),
                             ("exposure_box", settings.exposure_s), ("slit_width_box", settings.slit_width_mm),

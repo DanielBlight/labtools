@@ -51,7 +51,8 @@ async def open_real_range(
             gain=settings.gain,
             speed=settings.speed,
             exposure_time=settings.exposure_s,
-            roi=None,
+            roi=(settings.detector_roi() if settings.first_row or settings.row_count
+                 or settings.x_bin_mode == "detector" else None),
             entrance_slit_width_mm=settings.slit_width_mm,
         )
 

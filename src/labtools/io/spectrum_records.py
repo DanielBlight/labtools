@@ -5,7 +5,7 @@ CSV remains available through DarkSpectrum, but carries no settings provenance.
 """
 
 import json
-from dataclasses import asdict, fields
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -79,11 +79,10 @@ def load_dark_record(path: str | Path) -> DarkRecord:
             raise ValueError("Invalid dark metadata")
         if meta["kind"] != "dark":
             raise ValueError("Unsupported dark archive schema")
-        if not isinstance(meta["settings"], dict) or set(meta["settings"]) != {
-            field.name for field in fields(SpectrumSettings)
-        }:
-            raise ValueError("Dark archive must specify every settings field")
-        settings = SpectrumSettings(**meta["settings"])
+        try:
+            settings = SpectrumSettings.from_record(meta["settings"])
+        except ValueError as error:
+            raise ValueError("Dark archive must specify every settings field") from error
         settings.validate()
         if type(meta["synthetic_data"]) is not bool or meta["synthetic_data"] != (
             settings.backend == "simulation"
