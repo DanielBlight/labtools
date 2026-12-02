@@ -5,7 +5,9 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
+from matplotlib.colors import LogNorm
 
 pytest.importorskip("PyQt6.QtWidgets", exc_type=ImportError)
 from PyQt6.QtCore import Qt
@@ -15,6 +17,7 @@ from PyQt6.QtWidgets import QApplication, QFormLayout, QMessageBox
 from labtools.gui.native_workspace import create_window
 from labtools.runtime.session import ResourceBusyError
 from labtools.simulation.operator_session import SimulatedOperatorSession
+from labtools.visualisation.intensity_map import MIRROR_Y_PER_X_SCALE
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -210,6 +213,39 @@ def test_horiba_detector_selector_switches_back_to_spad_after_disconnect(window)
     spin(app, lambda: not horiba.busy)
     assert horiba.unsaved() and horiba.last_result['map'].shape == (2, 2)
     assert horiba.session.connected and not panel.map_controller.busy
+    assert horiba.toolbar.isVisibleTo(panel)
+    assert horiba.log_colour_scale.text() == panel.log_colour_scale.text()
+    assert horiba.custom_colour_limits.text() == panel.custom_colour_limits.text()
+    assert horiba._image.get_cmap().name == panel.image.get_cmap().name
+    assert horiba.axes.get_aspect() == pytest.approx(MIRROR_Y_PER_X_SCALE)
+    assert horiba.progress.value() == 4
+    assert horiba.colourbar.ax.get_ylabel() == 'Summed CCD counts per exposure'
+
+    raw = np.array([[-5., 0.], [2., 20.]])
+    horiba.last_result['map'][:] = raw
+    horiba._draw(horiba.last_result)
+    horiba.custom_colour_limits.setChecked(True)
+    assert horiba.colour_limits_widget.isVisibleTo(panel)
+    horiba.colour_min.setValue(-10)
+    horiba.colour_max.setValue(30)
+    assert horiba._image.get_clim() == (-10, 30)
+    horiba.log_colour_scale.setChecked(True)
+    assert isinstance(horiba._image.norm, LogNorm)
+    assert 'Showing automatic limits' in horiba.plot_meta.text()
+    assert horiba._image.get_clim() == (2, 20)
+    horiba.colour_min.setValue(1)
+    assert horiba._image.get_clim() == (1, 30)
+    np.testing.assert_array_equal(np.ma.getmaskarray(horiba._image.get_array()), [[True, True], [False, False]])
+    np.testing.assert_array_equal(horiba.last_result['map'], raw)
+    assert not panel.log_colour_scale.isChecked()
+    assert not panel.custom_colour_limits.isChecked()
+
+    horiba.preview_button.click()
+    spin(app, lambda: not horiba.busy)
+    assert horiba.colourbar is None and horiba.axes.lines
+    assert not horiba.log_colour_scale.isEnabled()
+    assert horiba.log_colour_scale.isChecked()
+    assert horiba.unsaved()
     panel.detector_selector.setCurrentIndex(0)
     spin(app, lambda: not horiba.busy)
     assert panel.detector_selector.currentText() == 'SPAD / IDQ'

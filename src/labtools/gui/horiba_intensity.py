@@ -3,16 +3,18 @@
 from pathlib import Path
 
 import numpy as np
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import (
+    QAbstractSpinBox,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -20,10 +22,16 @@ from PyQt6.QtWidgets import (
 )
 
 from labtools.acquisition.horiba_intensity import Settings, new_result, save_map
+from labtools.gui.compact_plot import repair_plot_geometry
 from labtools.gui.retained_run_controls import allow_replacement
-from labtools.gui.workspace_studio import add_card
+from labtools.gui.workspace_studio import add_card, install_map_colour_limits
 from labtools.runtime.horiba_intensity import HoribaIntensitySession
 from labtools.runtime.operator_spectrum import ensure_operator_spectrum
+from labtools.visualisation.intensity_map import (
+    MIRROR_Y_PER_X_SCALE,
+    PlotSettings,
+    colour_mapping,
+)
 
 
 class HoribaMapControls(QWidget):
@@ -117,10 +125,33 @@ class HoribaMapControls(QWidget):
         self.stop_button.clicked.connect(self.request_stop)
         self.disconnect_button.clicked.connect(self.disconnect)
         self.save_result_button.clicked.connect(self.save)
-        self.figure = Figure(layout="constrained")
+        self.figure = Figure()
         self.canvas = FigureCanvasQTAgg(self.figure)
+        self.toolbar = NavigationToolbar2QT(self.canvas, panel)
         self.axes = self.figure.add_subplot()
         self.axes.set_title("HORIBA intensity")
+        self.colourbar = None
+        self._image = None
+        self._plot_values = None
+        self._plot_summary = "No map acquired"
+        self.plot_meta = QLabel(self._plot_summary)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.log_colour_scale = QCheckBox("Log colour scale")
+        self.custom_colour_limits = QCheckBox("Manual limits")
+        self.colour_min, self.colour_max = QDoubleSpinBox(), QDoubleSpinBox()
+        for box, value in ((self.colour_min, 0), (self.colour_max, 1000)):
+            # Dark-subtracted CCD counts may be negative in linear mode.
+            box.setRange(-1e15, 1e15)
+            box.setDecimals(3)
+            box.setSingleStep(100)
+            box.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+            box.setValue(value)
+            box.valueChanged.connect(self._refresh_colours)
+        install_map_colour_limits(self)
+        self.log_colour_scale.toggled.connect(self._refresh_colours)
+        self.custom_colour_limits.toggled.connect(self._toggle_limits)
         self.timer = QTimer(self)
         self.timer.setInterval(160)
         self.timer.timeout.connect(self.poll)
@@ -190,8 +221,20 @@ class HoribaMapControls(QWidget):
         self._count = 0
         self.figure.clear()
         self.axes = self.figure.add_subplot()
+        self.colourbar = None
         self._image = None
-        self.canvas.draw_idle()
+        self._plot_values = None
+        self._plot_summary = "Waiting for test exposure" if preview else "Waiting for map data"
+        self.plot_meta.setText(self._plot_summary)
+        self.progress.setRange(0, 1 if preview else result["map"].size)
+        self.progress.setValue(0)
+        self._set_colour_controls_enabled(not preview)
+        self.toolbar.update()
+        if not preview:
+            self._draw(result)
+        else:
+            repair_plot_geometry(self)
+            self.canvas.draw_idle()
         self.status.setText("Preparing HORIBA. Allow time for grating movement and warm-up.")
         self.refresh()
         self.timer.start()
@@ -230,21 +273,60 @@ class HoribaMapControls(QWidget):
         self.disconnect_button.setEnabled(not self.busy and self.session.connected)
         self.save_result_button.setEnabled(not self.busy and self.last_result is not None)
 
+    def _resize_plot(self, _event):
+        repair_plot_geometry(self)
+
+    def _set_colour_controls_enabled(self, enabled):
+        for control in (self.log_colour_scale, self.custom_colour_limits, self.colour_limits_widget):
+            control.setEnabled(enabled)
+
+    def _toggle_limits(self, checked):
+        self.colour_limits_widget.setVisible(checked)
+        self._refresh_colours()
+
+    def _refresh_colours(self, *_):
+        if self._image is None or self._plot_values is None:
+            return
+        use_log = self.log_colour_scale.isChecked()
+        settings = PlotSettings(use_log_scale=use_log)
+        detail = ""
+        if self.custom_colour_limits.isChecked():
+            manual = PlotSettings(use_log_scale=use_log, vmin_cps=self.colour_min.value(),
+                                  vmax_cps=self.colour_max.value())
+            try:
+                manual.validate()
+            except ValueError as error:
+                detail = f" {error} Showing automatic limits."
+            else:
+                settings = manual
+        display, norm = colour_mapping(self._plot_values, settings)
+        self._image.set_data(display)
+        self._image.set_norm(norm)
+        self.colourbar.update_normal(self._image)
+        if use_log:
+            detail += " Log display hides zero and negative values."
+        self.plot_meta.setText(self._plot_summary + detail)
+        repair_plot_geometry(self)
+        self.canvas.draw_idle()
+
     def _draw(self, result):
         x, y = result["x"], result["y"]
         data = result["map"].copy()
-        low, high = float(np.nanmin(data)), float(np.nanmax(data))
+        self._plot_values = data
         if self._image is None:
             dx, dy = (x[1] - x[0]) / 2, (y[1] - y[0]) / 2
-            self._image = self.axes.imshow(data, origin="lower", aspect="auto", interpolation="nearest",
-                                          extent=(x[0]-dx, x[-1]+dx, y[0]-dy, y[-1]+dy))
+            self._image = self.axes.imshow(
+                data, origin="lower", aspect=MIRROR_Y_PER_X_SCALE, interpolation="nearest",
+                cmap="inferno", extent=(x[0] - dx, x[-1] + dx, y[0] - dy, y[-1] + dy),
+            )
             mode = "Zero order" if self._running_settings.mode == "zero" else "Fixed centre"
-            self.axes.set(xlabel="Mirror X (V)", ylabel="Mirror Y (V)", title=f"HORIBA · {mode}")
-            self.figure.colorbar(self._image, ax=self.axes, label="Summed CCD counts per exposure")
-        else:
-            self._image.set_data(data)
-        self._image.set_clim(low, high if high > low else low + 1)
-        self.canvas.draw_idle()
+            self.axes.set(xlabel="Mirror X voltage (V)", ylabel="Mirror Y voltage (V)", title=f"HORIBA · {mode}")
+            self.colourbar = self.figure.colorbar(self._image, ax=self.axes, pad=.03)
+            self.colourbar.set_label("Summed CCD counts per exposure")
+            self.toolbar.push_current()
+        self.progress.setValue(self._count)
+        self._plot_summary = f"{self._count}/{data.size} pixels · session {self.session.generation}."
+        self._refresh_colours()
 
     def poll(self):
         if self.job is None:
@@ -277,6 +359,10 @@ class HoribaMapControls(QWidget):
             self.axes.fill_between(axis, 0, raw, where=result["band"], alpha=.22)
             self.axes.set(xlabel="Detector column" if self._running_settings.mode == "zero" else "Wavelength (nm)",
                           ylabel="Raw CCD counts", title="Test exposure (no scan-mirror movement)")
+            self.progress.setValue(1)
+            self.plot_meta.setText("Raw detector trace · map colour controls do not apply.")
+            repair_plot_geometry(self)
+            self.toolbar.push_current()
             self.canvas.draw_idle()
             self.status.setText(f"Drive {result['actual']:.3f} nm · peak raw {peak:.6g} · summed {total:.6g}. "
                                 "Check for clipping before mapping.")

@@ -219,14 +219,27 @@ def actions(layout, panel, buttons):
     layout.addLayout(row)
 
 
-def result_view(panel):
+def install_map_colour_limits(panel):
+    limits = QWidget()
+    limits_form = QFormLayout(limits)
+    limits_form.setContentsMargins(0, 0, 0, 0)
+    limits_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+    limits_form.addRow('Minimum', panel.colour_min)
+    panel.colour_min.show()
+    limits_form.addRow('Maximum', panel.colour_max)
+    panel.colour_max.show()
+    panel.colour_limits_widget = limits
+    limits.hide()
+
+
+def result_view(panel, *, map_controls=False):
     from labtools.gui.compact_plot import repair_plot_geometry
     frame = QFrame()
     frame.setObjectName('studioCard')
     layout = QVBoxLayout(frame)
     layout.setContentsMargins(6, 6, 6, 6)
     layout.setSpacing(4)
-    if hasattr(panel, 'map_controller'):
+    if map_controls:
         display = QFrame()
         display.setObjectName('plotControls')
         display_row = QHBoxLayout(display)
@@ -246,8 +259,12 @@ def result_view(panel):
     panel.canvas.setMinimumSize(160, 150)
     panel.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
     repair_plot_geometry(panel)
-    panel._studio_resize_connection = panel.canvas.mpl_connect(
-        'resize_event', lambda event: repair_plot_geometry(panel))
+    resize = getattr(panel, "_resize_plot", None)
+    if resize is None:
+        panel._studio_resize_connection = panel.canvas.mpl_connect(
+            'resize_event', lambda _event: repair_plot_geometry(panel))
+    else:
+        panel._studio_resize_connection = panel.canvas.mpl_connect('resize_event', resize)
     layout.addWidget(panel.canvas, 1)
     panel.canvas.show()
     panel.plot_meta.setMinimumWidth(0)
@@ -255,7 +272,7 @@ def result_view(panel):
     panel.plot_meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
     layout.addWidget(panel.plot_meta)
     panel.plot_meta.show()
-    if hasattr(panel, 'map_controller'):
+    if map_controls:
         panel.progress.setFixedHeight(14)
         layout.addWidget(panel.progress)
         panel.progress.show()
@@ -313,16 +330,7 @@ def map_view(panel):
     output_card.findChild(QFormLayout).setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
     for widget in (panel.output_root, browse):
         widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-    limits = QWidget()
-    limits_form = QFormLayout(limits)
-    limits_form.setContentsMargins(0, 0, 0, 0)
-    limits_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-    limits_form.addRow('Minimum', panel.colour_min)
-    panel.colour_min.show()
-    limits_form.addRow('Maximum', panel.colour_max)
-    panel.colour_max.show()
-    panel.colour_limits_widget = limits
-    limits.hide()
+    install_map_colour_limits(panel)
     bottom = QWidget()
     bottom_layout = QVBoxLayout(bottom)
     bottom_layout.setContentsMargins(0, 0, 0, 0)
@@ -330,7 +338,7 @@ def map_view(panel):
     actions(bottom_layout, panel, [panel.start_button, panel.resume_button, panel.stop_button])
     control_layout.addWidget(bottom)
     split.addWidget(controls)
-    spad_result = result_view(panel)
+    spad_result = result_view(panel, map_controls=True)
     if horiba_available:
         from labtools.gui.horiba_intensity import HoribaMapControls
 
@@ -341,7 +349,7 @@ def map_view(panel):
         control_layout.addWidget(horiba.actions)
         plots = QStackedWidget()
         plots.addWidget(spad_result)
-        plots.addWidget(horiba.canvas)
+        plots.addWidget(result_view(horiba, map_controls=True))
         split.addWidget(plots)
 
         def present(index):

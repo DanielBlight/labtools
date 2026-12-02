@@ -26,6 +26,13 @@ returned to the reviewed home position at the end. Stop is cooperative; a
 blocked SDK call is not a confirmed hardware abort. Workspace close waits for
 cleanup, and unsaved CCD maps are tracked separately from SPAD maps.
 
+The live map uses the same inferno colour map, calibrated aspect, toolbar,
+**Log colour scale**, and **Manual limits** controls as SPAD / IDQ. CCD colour
+limits are independent. Linear mode allows negative dark-subtracted values.
+Log mode hides nonpositive pixels and requires a positive manual minimum.
+These controls never change the saved counts. They do not apply to the raw
+Test exposure trace.
+
 Saved NPZs include intensity, raw median sums and peaks, all three raw frame
 sums and peaks, acquisition order, completed mask, timing, detector settings,
 and session/warm-up metadata. An incomplete map may be saved after Stop;

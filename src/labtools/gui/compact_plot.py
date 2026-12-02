@@ -13,7 +13,7 @@ def repair_plot_geometry(panel):
     tick_width = max((label.get_window_extent(renderer).width for label in axis.get_yticklabels() if label.get_visible()), default=30.0)
     label_width = axis.yaxis.label.get_window_extent(renderer).width if axis.yaxis.label.get_visible() else 0.0
     left_px, bottom_px, top_px = max(78.0, tick_width + label_width + 28.0), 58.0, 38.0
-    if hasattr(panel, 'colourbar'):
+    if getattr(panel, 'colourbar', None) is not None:
         right_px, gap_px, bar_px = 105.0, 16.0, 15.0
         available_w = max(20.0, width - left_px - right_px)
         available_h = max(20.0, height - bottom_px - top_px)
@@ -43,6 +43,6 @@ def repair_plot_geometry(panel):
                                         axes_h / height])
     else:
         right_px = 28.0
-        panel.ax.set_position([left_px / width, bottom_px / height,
+        axis.set_position([left_px / width, bottom_px / height,
                                max(0.2, (width-left_px-right_px)/width),
                                max(0.2, (height-bottom_px-top_px)/height)])
