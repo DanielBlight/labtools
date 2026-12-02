@@ -276,7 +276,16 @@ def map_view(panel):
     control_layout.setContentsMargins(0, 0, 0, 0)
     scroll, form_layout = scroll_content()
     control_layout.addWidget(scroll, 1)
-    add_card(form_layout, 'Scan', [
+    horiba_available = (getattr(panel.workspace, 'simulation_only', False)
+                        or getattr(panel.workspace, 'all_hardware_enabled', False))
+    if horiba_available:
+        from PyQt6.QtWidgets import QComboBox, QStackedWidget
+
+        selector = QComboBox()
+        selector.addItems(['SPAD / IDQ', 'HORIBA CCD'])
+        add_card(form_layout, 'Measurement', [('Detector', selector)])
+        selector.setToolTip('HORIBA keeps the optical path reserved until Disconnect or switching to SPAD.')
+    scan_card = add_card(form_layout, 'Scan', [
         (None, two_column_fields([
             ('X start (V)', panel.x_start), ('Y start (V)', panel.y_start),
             ('X end (V)', panel.x_stop), ('Y end (V)', panel.y_stop),
@@ -286,7 +295,7 @@ def map_view(panel):
         (None, panel.serpentine),
     ])
     panel.time_controller_toggle.setChecked(True)
-    add_card(form_layout, 'Counter', [
+    counter_card = add_card(form_layout, 'Counter', [
         ('Address', panel.address),
         (None, two_column_fields([
             ('Channel', panel.channel_1), ('Edge', panel.edge_1),
@@ -314,7 +323,6 @@ def map_view(panel):
     panel.colour_max.show()
     panel.colour_limits_widget = limits
     limits.hide()
-    form_layout.addStretch(1)
     bottom = QWidget()
     bottom_layout = QVBoxLayout(bottom)
     bottom_layout.setContentsMargins(0, 0, 0, 0)
@@ -322,7 +330,50 @@ def map_view(panel):
     actions(bottom_layout, panel, [panel.start_button, panel.resume_button, panel.stop_button])
     control_layout.addWidget(bottom)
     split.addWidget(controls)
-    split.addWidget(result_view(panel))
+    spad_result = result_view(panel)
+    if horiba_available:
+        from labtools.gui.horiba_intensity import HoribaMapControls
+
+        horiba = HoribaMapControls(panel, scan_card, output_card)
+        panel.horiba_map = horiba
+        panel.detector_selector = selector
+        form_layout.addWidget(horiba)
+        control_layout.addWidget(horiba.actions)
+        plots = QStackedWidget()
+        plots.addWidget(spad_result)
+        plots.addWidget(horiba.canvas)
+        split.addWidget(plots)
+
+        def present(index):
+            ccd = index == 1
+            for widget in (counter_card, bottom):
+                widget.setVisible(not ccd)
+            panel.integration.parentWidget().setVisible(not ccd)
+            panel.statusBar().setVisible(not ccd)
+            horiba.setVisible(ccd)
+            horiba.actions.setVisible(ccd)
+            plots.setCurrentIndex(index)
+
+        def select(index):
+            previous = plots.currentIndex()
+            if horiba.busy or panel.map_controller.busy:
+                selector.blockSignals(True)
+                selector.setCurrentIndex(previous)
+                selector.blockSignals(False)
+                return
+            if index == 0 and horiba.session.connected:
+                selector.blockSignals(True)
+                selector.setCurrentIndex(1)
+                selector.blockSignals(False)
+                horiba.disconnect(switch_to_spad=True)
+                return
+            present(index)
+
+        selector.currentIndexChanged.connect(select)
+        present(0)
+    else:
+        split.addWidget(spad_result)
+    form_layout.addStretch(1)
     panel.laser_group.hide()
     panel.laser_light.hide()
 

@@ -193,3 +193,25 @@ def test_cube_arrows_follow_display_without_skipping_unacquired_pixels(window, m
     QTest.keyClick(panel.x_points, Qt.Key.Key_Up)
     assert panel._selected_cube_pixel == (1, 0)
     assert all(state.owner is None for state in workspace._ownership.status().resources)
+
+
+def test_horiba_detector_selector_switches_back_to_spad_after_disconnect(window):
+    app, widget, workspace = window
+    panel = widget.pages['Intensity map']
+    horiba = panel.horiba_map
+    widget.tabs.setCurrentWidget(panel)
+    assert panel.detector_selector.currentText() == 'SPAD / IDQ'
+    panel.detector_selector.setCurrentIndex(1)
+    panel.x_points.setValue(2)
+    panel.y_points.setValue(2)
+    panel.save_results.setChecked(False)
+    horiba.warmup.setValue(0)
+    horiba.start_button.click()
+    spin(app, lambda: not horiba.busy)
+    assert horiba.unsaved() and horiba.last_result['map'].shape == (2, 2)
+    assert horiba.session.connected and not panel.map_controller.busy
+    panel.detector_selector.setCurrentIndex(0)
+    spin(app, lambda: not horiba.busy)
+    assert panel.detector_selector.currentText() == 'SPAD / IDQ'
+    assert horiba.unsaved() and not horiba.session.connected
+    assert all(state.owner is None for state in workspace._ownership.status().resources)

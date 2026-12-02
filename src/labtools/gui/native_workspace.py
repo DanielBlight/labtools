@@ -310,6 +310,9 @@ def create_window(workspace):
 
         def stop_all(self):
             errors = stop_workflows(self.pages)
+            ccd = getattr(self.pages["Intensity map"], "horiba_map", None)
+            if ccd is not None:
+                ccd.request_stop()
             if all_hardware and (self.laser_panel.model.connected or self.laser_panel.busy):
                 self.laser_panel.command("off")
             if self.camera_window.busy:
@@ -325,7 +328,8 @@ def create_window(workspace):
             laser = getattr(self, "laser_panel", None)
             analysis = getattr(self, "analysis_panel", None)
             saving = any(getattr(button, "_save_job", None) is not None for button in self.findChildren(QPushButton))
-            return (saving or (analysis is not None and analysis.future is not None)
+            ccd = getattr(self.pages["Intensity map"], "horiba_map", None)
+            return ((ccd is not None and ccd.busy) or saving or (analysis is not None and analysis.future is not None)
                     or bool(busy_workflows(self.pages)) or self.camera_window.busy
                     or bool(hub is not None and hub.busy)
                     or bool(all_hardware and laser is not None and laser.busy))
@@ -396,6 +400,14 @@ def create_window(workspace):
                 self.report.setPlainText("Waiting for running jobs. Retained saves are allowed to finish; other work is stopping.")
                 event.ignore()
                 return
+            ccd = getattr(self.pages["Intensity map"], "horiba_map", None)
+            if ccd is not None and ccd.session.connected:
+                ccd.disconnect()
+                if ccd.busy:
+                    self._close_after_cleanup = True
+                    self._close_retry.start()
+                event.ignore()
+                return
             self._close_retry.stop()
             self._close_after_cleanup = False
             if "Alignment" in self.pages:
@@ -403,6 +415,8 @@ def create_window(workspace):
             from labtools.gui.retained_run_controls import confirm_discard, has_unsaved
 
             unsaved = [name for name, panel in self.pages.items() if name != "Anneal programs" and has_unsaved(panel)]
+            if ccd is not None and ccd.unsaved():
+                unsaved.append("HORIBA intensity")
             if unsaved and not confirm_discard(self, unsaved, closing=True):
                 self.overview_status.setText("Close cancelled. Save retained results from the listed tabs before closing.")
                 event.ignore()

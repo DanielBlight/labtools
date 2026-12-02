@@ -1,0 +1,124 @@
+"""Exercise the shared worker and reservation handoff without native hardware."""
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from pathlib import Path
+from threading import Event, get_ident
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from labtools.acquisition.horiba_intensity import Settings, new_result, save_map
+from labtools.runtime import horiba_intensity
+from labtools.runtime.horiba_intensity import HoribaIntensitySession
+from labtools.runtime.operator_spectrum import ensure_operator_spectrum
+from labtools.runtime.session import ResourceBusyError
+from labtools.runtime.workflow_batch import has_owner
+from labtools.simulation.operator_session import SimulatedOperatorSession
+
+PROFILE = Path(__file__).resolve().parents[1] / 'examples/workspace/working-lab/candidate.json'
+
+
+def test_shared_worker_reuses_session_and_releases_at_handoff(tmp_path, monkeypatch):
+    seen = []
+    worker_threads = set()
+    loops = set()
+    start_capture = Event()
+    proceed = Event()
+    pause = Event()
+
+    @asynccontextmanager
+    async def detector(workspace, settings):
+        assert has_owner(workspace._ownership, 'Spectrum')
+        seen.append('open')
+        worker_threads.add(get_ident())
+        loops.add(asyncio.get_running_loop())
+        frames = 0
+
+        async def capture(light, _x, _y):
+            nonlocal frames
+            worker_threads.add(get_ident())
+            loops.add(asyncio.get_running_loop())
+            frames += 1
+            if light and pause.is_set():
+                pause.clear()
+                start_capture.set()
+                await asyncio.to_thread(proceed.wait, 3)
+            spike = 10000 if light and frames % 3 == 2 else 0
+            return np.arange(2.), np.array([20. + spike, 30.]) if light else np.array([2., 3.])
+
+        try:
+            yield 0., capture
+        finally:
+            seen.append('close')
+            worker_threads.add(get_ident())
+            loops.add(asyncio.get_running_loop())
+
+    @asynccontextmanager
+    async def mirror(workspace):
+        assert has_owner(workspace._ownership, 'Intensity map')
+
+        async def move(x, y):
+            seen.append((x, y))
+
+        try:
+            yield SimpleNamespace(move_to=move)
+        finally:
+            seen.append('home')
+
+    monkeypatch.setattr(horiba_intensity, 'simulated_detector', detector)
+    monkeypatch.setattr(horiba_intensity, 'cube_mirror', mirror)
+    with SimulatedOperatorSession(PROFILE, preferences_path=tmp_path / 'preferences.json') as workspace:
+        runtime = ensure_operator_spectrum(workspace)
+        session = HoribaIntensitySession(runtime)
+        runtime.intensity = session
+        settings = Settings(mode='zero', nx=2, ny=2, settle=0)
+        initial = new_result(settings)
+        assert session.submit(settings, initial, preview=True).result(5) is None
+        assert initial['session_frame_start'] == 5
+        assert not any(isinstance(item, tuple) for item in seen)
+        with pytest.raises(ResourceBusyError):
+            workspace._ownership.reserve('Spectrum')
+        config = workspace._ownership.config
+        extras = set(config.map_resources) - set(config.spectrum_resources)
+        with (
+            workspace._ownership.session.reserve('test contention', extras),
+            pytest.raises(ResourceBusyError),
+        ):
+            session.submit(settings, new_result(settings), preview=False)
+        assert session.connected
+        result = new_result(settings)
+        assert session.submit(settings, result, preview=False).result(5) is None
+        assert result['reused_session'] and seen.count('open') == 1
+        np.testing.assert_equal(result['map'], np.full((2, 2), 45.))
+        assert result['sequence'].tolist() == [[0, 1], [3, 2]]
+        path = tmp_path / 'map.npz'
+        save_map(path, result, settings, 'simulation', 'test', 'complete')
+        with np.load(path, allow_pickle=False) as archive:
+            assert archive['frame_sums'].shape == (2, 2, 3)
+            assert archive['frame_peaks'].max() == 10020
+            assert archive['warmup_sums'].size == 5
+            assert json.loads(archive['metadata_json'].item())['reused_session']
+        pause.set()
+        stopped = new_result(settings)
+        job = session.submit(settings, stopped, preview=False)
+        assert start_capture.wait(3)
+        job.cancel()
+        proceed.set()
+        assert job.result(5) is None
+        assert not np.isfinite(stopped['map']).any() and seen[-1] == 'home'
+        assert session.connected
+        changed = replace(settings, slit=.1)
+        assert session.submit(changed, new_result(changed), preview=True).result(5) is None
+        assert session.generation == 2 and seen.count('open') == 2
+        session.disconnect().result(5)
+        assert seen.count('close') == 2 and len(loops) == len(worker_threads) == 1
+        assert all(state.owner is None for state in workspace._ownership.status().resources)
+        # Ordinary Spectrum still uses the same worker after the optical reservation is released.
+        with workspace._ownership.reserve('Spectrum'):
+            settings = workspace.drafts.values['spectrum']
+            spectrum = asyncio.run(runtime.facade.acquire(settings))
+            assert spectrum.intensity.ndim == 1

@@ -124,6 +124,9 @@ class OperatorSpectrumRuntime:
             yield CheckedBackend()
 
     def close(self):
+        intensity = getattr(self, "intensity", None)
+        if intensity is not None:
+            intensity.finish()
         self.worker.close()
 
 
