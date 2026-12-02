@@ -164,7 +164,8 @@ def map_values(node, state, *, cancel=None):
     state.validate()
     a = node.arrays
     if node.kind == 'map':
-        key = state.quantity
+        ccd = 'intensity' in a
+        key = 'intensity' if ccd else state.quantity
         if key == 'rates' and 'rates' not in a and 'summed' in a and state.channel == -1:
             key = 'summed'
         if key not in a:
@@ -179,7 +180,7 @@ def map_values(node, state, *, cancel=None):
                 value = value[state.channel]
             else:
                 raise AnalysisError('Selected channel is not present')
-        elif state.channel != -1:
+        elif not ccd and state.channel != -1:
             raise AnalysisError('This archive only contains a summed map')
         result = np.array(value, dtype=float, copy=True)
     elif node.kind == 'cube':
@@ -260,6 +261,14 @@ def compare(first, second, mode):
 def quantity_key(node, state):
     a = node.arrays
     if node.kind == 'map':
+        if 'intensity' in a:
+            settings = node.metadata.get('settings')
+            if not isinstance(settings, dict):
+                settings = {}
+            mode = settings.get('mode')
+            band = tuple(settings.get(name) for name in ('centre', 'low', 'high')) if mode == 'fixed' else ()
+            return ('map', node.synthetic, 'ccd counts/exposure', mode, band,
+                    *(settings.get(name) for name in ('preset', 'exposure', 'gain', 'speed', 'slit', 'dark')))
         key = state.quantity
         channels = tuple(np.asarray(a.get('channels', ())).tolist())
         channel = channels[state.channel:state.channel + 1] if state.channel >= 0 else channels

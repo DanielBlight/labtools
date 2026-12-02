@@ -38,3 +38,11 @@ sums and peaks, acquisition order, completed mask, timing, detector settings,
 and session/warm-up metadata. An incomplete map may be saved after Stop;
 there is no HORIBA resume or Sequences integration in this version. Launching
 with simulation does not import the native HORIBA SDK.
+
+For **Multiple Z focuses**, connect Stage, enter the DC levels and sweeps, and
+start the HORIBA map. The existing stage motion policy applies and HORIBA
+stays connected between planes. Select a retained plane from the dropdown
+below **Save results**. A stack save writes an NPZ and PNG per measured plane
+and a `run.json` index. Open the stack folder or any plane NPZ in **Analysis**.
+Single-map autosave and **Save results** also write a matching PNG. Previously
+saved HORIBA NPZs open without conversion as summed CCD counts per exposure.

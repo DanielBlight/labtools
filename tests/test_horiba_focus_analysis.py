@@ -1,0 +1,133 @@
+"""HORIBA focus stack moves, cooperative stop, and offline CCD output."""
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from matplotlib.figure import Figure
+
+from labtools.acquisition.horiba_intensity import Settings
+from labtools.analysis.loaders import LoadSession
+from labtools.analysis.plotting import render
+from labtools.analysis.processing import PlotState, map_values, quantity_key
+from labtools.runtime.focus_stack import FocusPlan
+from labtools.runtime.horiba_focus import HoribaFocusJob
+from labtools.runtime.horiba_intensity import HoribaIntensitySession
+from labtools.runtime.operator_spectrum import ensure_operator_spectrum
+from labtools.runtime.sample_stage import SampleStage
+from labtools.simulation.operator_session import SimulatedOperatorSession
+from labtools.visualisation.intensity_map import PlotSettings
+
+PROFILE = Path(__file__).resolve().parents[1] / 'examples/workspace/working-lab/candidate.json'
+
+
+def test_legacy_horiba_archive_preserves_signed_values_and_units(tmp_path):
+    path = tmp_path / 'old-map.npz'
+    values = np.array([[-5., 8.], [1., 100.]])
+    mask = np.array([[True, True], [True, False]])
+    np.savez(path, x_v=[0., 1.], y_v=[0., 1.], intensity=values, completed_mask=mask,
+             metadata_json=json.dumps({'kind': 'quick-horiba-map', 'state': 'stopped'}))
+    dataset = LoadSession().load(path)
+    assert dataset.status == 'stopped' and 'rates' not in dataset.arrays
+    expected = values.copy()
+    expected[~mask] = np.nan
+    np.testing.assert_equal(map_values(dataset, PlotState()), expected)
+    assert quantity_key(dataset, PlotState())[2] == 'ccd counts/exposure'
+    figure = Figure()
+    render(figure, dataset, PlotState())
+    assert figure.axes[-1].get_ylabel() == 'Summed CCD counts per exposure'
+
+
+@pytest.mark.parametrize('stop', [False, True])
+def test_stage_focus_stack_reuses_session_and_saves_each_plane(tmp_path, monkeypatch, stop):
+    stage = SampleStage(simulated=True, realtime=False)
+    token = stage.claim()
+    stage.call(token, 'connect')
+    stage.release(token)
+    try:
+        with SimulatedOperatorSession(PROFILE, preferences_path=tmp_path / 'preferences.json') as workspace:
+            runtime = ensure_operator_spectrum(workspace)
+            session = HoribaIntensitySession(runtime)
+            runtime.intensity = session
+            if stop:
+                original = stage.call
+                def traced(token, command, **kwargs):
+                    state = original(token, command, **kwargs)
+                    if command == 'read' and session.frame_count >= 12:
+                        stage.request_stop()
+                    return state
+                monkeypatch.setattr(stage, 'call', traced)
+            settings = Settings(mode='zero', nx=2, ny=2, settle=0, warmup=0, dark=False)
+            job = HoribaFocusJob(session, stage, FocusPlan((1., 2.)), settings, tmp_path, PlotSettings())
+            job.future.result(timeout=12)
+            assert job.result() is None
+            assert job.run['status'] == ('stopped' if stop else 'completed')
+            entries = job.run['maps']
+            assert [entry['requested_dc_v'] for entry in entries] == ([1.] if stop else [1., 2.])
+            assert not stage.busy and session.connected and session.generation == 1
+            if not stop:
+                assert entries[-1]['result'].data['reused_session']
+            dataset = LoadSession().load(job.saved_path)
+            assert len(dataset.children) == len(entries)
+            for index, child in enumerate(dataset.children, 1):
+                assert child.kind == 'map' and np.isfinite(map_values(child, PlotState())).all()
+                assert (job.saved_path / f'map-{index:04d}.png').read_bytes().startswith(b'\x89PNG')
+            session.disconnect().result(5)
+            assert all(resource.owner is None for resource in workspace._ownership.status().resources)
+    finally:
+        stage.shutdown()
+
+
+def test_workspace_horiba_start_honours_multiple_z_focus(tmp_path, monkeypatch):
+    from time import monotonic, sleep
+
+    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    qt = pytest.importorskip('PyQt6.QtWidgets', exc_type=ImportError)
+    from labtools.gui.native_workspace import create_window
+
+    app = qt.QApplication.instance() or qt.QApplication([])
+    monkeypatch.setenv('LOCALAPPDATA', str(tmp_path / 'local'))
+    monkeypatch.setenv('PROGRAMDATA', str(tmp_path / 'program'))
+    monkeypatch.delenv('LABTOOLS_INSTRUMENT_PROFILE', raising=False)
+    monkeypatch.setattr(qt.QMessageBox, 'question', lambda *args: qt.QMessageBox.StandardButton.Yes)
+    with SimulatedOperatorSession(PROFILE, preferences_path=tmp_path / 'prefs.json',
+                                  output_root=tmp_path, realtime=False) as session:
+        window = create_window(session)
+        panel = window.pages['Intensity map']
+        window.tabs.setCurrentWidget(panel)
+        panel.detector_selector.setCurrentIndex(1)
+        panel.x_points.setValue(2)
+        panel.y_points.setValue(2)
+        panel.save_results.setChecked(True)
+        panel.output_root.setText(str(tmp_path))
+        focus = panel.focus_controls
+        token = focus.stage.claim()
+        try:
+            focus.stage.call(token, 'connect')
+        finally:
+            focus.stage.release(token)
+        focus.enabled.setChecked(True)
+        focus.levels.setText('1, 2')
+        horiba = panel.horiba_map
+        horiba.mode.setCurrentIndex(horiba.mode.findData('zero'))
+        horiba.warmup.setValue(0)
+        horiba.dark.setChecked(False)
+        horiba.start_button.click()
+        try:
+            deadline = monotonic() + 15
+            while horiba.busy and monotonic() < deadline:
+                app.processEvents()
+                sleep(.01)
+            assert not horiba.busy
+            assert horiba.focus_plane.count() == 2 and horiba.result_saved
+            horiba.focus_plane.setCurrentIndex(0)
+            assert 'Z DC 1 V' in horiba.axes.get_title()
+            assert len(list(tmp_path.glob('horiba-focus-*/map-*.png'))) == 2
+        finally:
+            window.close()
+            deadline = monotonic() + 15
+            while window.any_busy() and monotonic() < deadline:
+                app.processEvents()
+                sleep(.01)
+            app.processEvents()

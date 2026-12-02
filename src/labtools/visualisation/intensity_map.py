@@ -113,6 +113,7 @@ def plot_intensity_map(
     output_path: str | Path | None = None,
     settings: PlotSettings | None = None,
     show: bool = True,
+    colour_label: str = "Count rate (counts s$^{-1}$)",
 ) -> tuple[Figure, Axes]:
     """Plot a completed or partial map using the same settings as the GUI."""
     x_values = np.asarray(x_values_v, dtype=float)
@@ -153,7 +154,7 @@ def plot_intensity_map(
         norm=norm,
     )
     colourbar = figure.colorbar(image, ax=axes, pad=0.03)
-    colourbar.set_label("Count rate (counts s$^{-1}$)")
+    colourbar.set_label(colour_label)
     axes.set_xlabel("Mirror X voltage (V)")
     axes.set_ylabel("Mirror Y voltage (V)")
     axes.set_title(title)

@@ -30,7 +30,7 @@ class HoribaIntensitySession:
     def connected(self):
         return self.context is not None and self.key is not None
 
-    def submit(self, settings, result, *, preview):
+    def validate(self, settings):
         ws = self.workspace
         ws._require_open()
         ws.plan.verify_sources()
@@ -47,17 +47,38 @@ class HoribaIntensitySession:
                 or settings.speed not in dict(options["speeds"]).values()
                 or settings.exposure < options["minimum_exposure_s"]):
             raise ValueError("Detector settings do not match the reviewed hardware profile")
+    def _reserve_scan(self):
+        extra = set(self.workspace._ownership.config.map_resources) - set(self.batch.resources)
+        return self.workspace._ownership.session.reserve("Sequence", extra) if extra else None
+
+    def reserve_stack(self, settings):
+        self.validate(settings)
+        fresh = self.batch is None
+        if fresh:
+            self.batch = Batch(self.workspace._ownership, ("Spectrum",))
+        try:
+            return self._reserve_scan()
+        except BaseException:
+            if fresh:
+                self._release()
+            raise
+
+    def release_stack(self, lease):
+        if lease is not None:
+            lease.release()
+        if not self.connected and not self.faulted:
+            self._release()
+
+    def submit(self, settings, result, *, preview, stack_reserved=False):
+        self.validate(settings)
+        ws = self.workspace
         fresh = self.batch is None
         if fresh:
             self.batch = Batch(ws._ownership, ("Spectrum",))
         mirror_lease = None
         try:
-            if not preview:
-                # cube_mirror requires the standard map authority. The shared optical
-                # resource is already held by the spectrum batch; reserve only the rest.
-                extra = set(ws._ownership.config.map_resources) - set(self.batch.resources)
-                if extra:
-                    mirror_lease = ws._ownership.session.reserve("Sequence", extra)
+            if not preview and not stack_reserved:
+                mirror_lease = self._reserve_scan()
             return self.runtime.worker._submit(
                 "HORIBA intensity", "test exposure" if preview else "intensity map",
                 lambda stopped: self._run(settings, result, preview, stopped, mirror_lease),

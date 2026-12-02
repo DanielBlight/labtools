@@ -427,8 +427,9 @@ class AnalysisPanel(QWidget):
         descendants = {item.kind for item in self.node.walk()}
         has_map = bool(descendants & {'map', 'cube'})
         has_spectrum = bool(descendants & {'spectrum', 'cube'})
+        spad_maps = any(item.kind == 'map' and 'intensity' not in item.arrays for item in self.node.walk())
         visibility = {
-            'quantity': 'map' in descendants, 'channel': 'map' in descendants,
+            'quantity': spad_maps, 'channel': spad_maps,
             'cube_view': 'cube' in descendants, 'variant': has_spectrum,
             'low_nm': has_spectrum, 'high_nm': has_spectrum,
             'pixel_x': kind == 'cube', 'pixel_y': kind == 'cube',

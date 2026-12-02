@@ -41,6 +41,8 @@ def _map(figure, axes, node, values, state, limits):
     axes.set_aspect(MIRROR_ASPECT, adjustable='box')
     axes.set(xlabel='Mirror X voltage (V)', ylabel='Mirror Y voltage (V)', title=node.label)
     unit = 'Counts' if state.quantity == 'counts' else 'Count rate (counts/s)'
+    if node.kind == 'map' and 'intensity' in node.arrays:
+        unit = 'Summed CCD counts per exposure'
     if node.kind == 'cube':
         unit = 'Wavelength / width (nm)' if state.cube_view in {'peak_wavelength', 'fit_width'} else 'Intensity (saved units)'
         if state.cube_view in {'area', 'fit_area'}:

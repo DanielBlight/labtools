@@ -1,6 +1,7 @@
 """HORIBA controls and results embedded in the existing Intensity map page."""
 
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
@@ -21,10 +22,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from labtools.acquisition.horiba_intensity import Settings, new_result, save_map
+from labtools.acquisition.horiba_intensity import Settings, new_result
 from labtools.gui.compact_plot import repair_plot_geometry
 from labtools.gui.retained_run_controls import allow_replacement
 from labtools.gui.workspace_studio import add_card, install_map_colour_limits
+from labtools.runtime.horiba_focus import HoribaFocusJob, save_plane, save_stack
 from labtools.runtime.horiba_intensity import HoribaIntensitySession
 from labtools.runtime.operator_spectrum import ensure_operator_spectrum
 from labtools.visualisation.intensity_map import (
@@ -49,6 +51,7 @@ class HoribaMapControls(QWidget):
         self.disconnecting = False
         self.stopping = False
         self.settings = None
+        self.focus_run = None
         controls = QVBoxLayout(self)
         controls.setContentsMargins(0, 0, 0, 0)
 
@@ -118,6 +121,11 @@ class HoribaMapControls(QWidget):
         actions.addLayout(row)
         actions.addWidget(self.disconnect_button)
         actions.addWidget(self.save_result_button)
+        self.focus_plane = QComboBox()
+        self.focus_plane.setToolTip("Select a retained HORIBA Z-focus plane")
+        self.focus_plane.currentIndexChanged.connect(self._show_focus_plane)
+        self.focus_plane.hide()
+        actions.addWidget(self.focus_plane)
         actions.addWidget(self.connection)
         actions.addWidget(self.status)
         self.start_button.clicked.connect(self._start)
@@ -210,7 +218,12 @@ class HoribaMapControls(QWidget):
         settings = self.snapshot()
         result = new_result(settings)
         try:
-            self.job = self.session.submit(settings, result, preview=preview)
+            focus = getattr(self.panel, "focus_controls", None)
+            if not preview and focus is not None and focus.enabled.isChecked():
+                self.job = HoribaFocusJob(self.session, focus.stage, focus.plan(), settings,
+                                          self._auto_root, self._export_plot_settings())
+            else:
+                self.job = self.session.submit(settings, result, preview=preview)
         except (ValueError, RuntimeError, OSError) as error:
             self.status.setText(str(error))
             return
@@ -266,6 +279,10 @@ class HoribaMapControls(QWidget):
         available = not self.busy and not self.session.faulted
         self.setEnabled(not self.busy)
         self.scan_card.setEnabled(not self.busy)
+        focus = getattr(self.panel, "focus_controls", None)
+        if focus is not None and (self.busy or self.panel.detector_selector.currentIndex() == 1):
+            focus.setEnabled(not self.busy)
+        self.focus_plane.setEnabled(not self.busy)
         self.output_card.setEnabled(not self.busy)
         self.start_button.setEnabled(available)
         self.preview_button.setEnabled(available)
@@ -331,6 +348,9 @@ class HoribaMapControls(QWidget):
     def poll(self):
         if self.job is None:
             return
+        if isinstance(self.job, HoribaFocusJob):
+            self._poll_focus(self.job)
+            return
         done = self.job.done()
         if not self.disconnecting:
             result = self._running_result
@@ -369,6 +389,9 @@ class HoribaMapControls(QWidget):
         else:
             if count:
                 self.last_result = result
+                self.focus_run = None
+                self.focus_plane.clear()
+                self.focus_plane.hide()
                 self.settings = self._running_settings
                 self.result_saved = False
                 self._state = "failed" if error else "stopped" if self.stopping else "complete"
@@ -377,7 +400,7 @@ class HoribaMapControls(QWidget):
                 try:
                     path = self.session.output_folder(self._auto_root) / "map.npz"
                     self._save(path)
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
                     self.status.setText(f"Autosave failed; retained map can still be saved: {exc}")
         self.refresh()
         if getattr(self, "_switch_to_spad", False):
@@ -385,18 +408,110 @@ class HoribaMapControls(QWidget):
             if error is None:
                 self.panel.detector_selector.setCurrentIndex(0)
 
+    def _export_plot_settings(self):
+        if not hasattr(self, "log_colour_scale"):
+            return PlotSettings()
+        use_log = self.log_colour_scale.isChecked()
+        if self.custom_colour_limits.isChecked():
+            limits = PlotSettings(use_log_scale=use_log, vmin_cps=self.colour_min.value(),
+                                  vmax_cps=self.colour_max.value())
+            try:
+                limits.validate()
+            except ValueError:
+                pass  # The live plot also falls back to automatic limits.
+            else:
+                return limits
+        return PlotSettings(use_log_scale=use_log)
+
+    def _poll_focus(self, job):
+        done = job.done()
+        data = job.current
+        if data is not None:
+            count = int(np.isfinite(data['map']).sum())
+            if data is not self._running_result or count != self._count:
+                self._running_result, self._count = data, count
+                if count:
+                    self._draw(data)
+        if not done:
+            if not self.stopping and job.run is not None:
+                index = len(job.run['maps']) + int(job.run['active'] is not None)
+                self.status.setText(f"Z focus plane {index} · {self._count} CCD pixels")
+            self.refresh()
+            return
+        self.timer.stop()
+        try:
+            error = job.result()
+        except Exception as exc:  # noqa: BLE001 - report the worker failure
+            error = exc
+        self.job = None
+        run = job.run
+        if run is not None:
+            run['maps'][:] = [entry for entry in run['maps'] if np.isfinite(entry['result'].data['map']).any()]
+        if run is not None and run['maps']:
+            self.focus_run = run
+            self.settings = self._running_settings
+            self.result_saved = job.saved_path is not None
+            self.focus_plane.blockSignals(True)
+            self.focus_plane.clear()
+            for entry in run['maps']:
+                self.focus_plane.addItem(f"Sweep {entry['sweep'] + 1}, Z DC {entry['requested_dc_v']:g} V")
+            self.focus_plane.setCurrentIndex(len(run['maps']) - 1)
+            self.focus_plane.blockSignals(False)
+            self.focus_plane.show()
+            self._show_focus_plane(self.focus_plane.currentIndex())
+        count = len(run['maps']) if run else 0
+        state = run['status'] if run else 'failed'
+        message = f"Z focus stack {state}: {count} maps retained."
+        if job.saved_path is not None:
+            message += f" Saved: {job.saved_path}"
+        if error is not None:
+            message += f" {error}"
+        self.status.setText(message)
+        self.refresh()
+
+    def _show_focus_plane(self, index):
+        if self.busy or self.focus_run is None or not 0 <= index < len(self.focus_run['maps']):
+            return
+        self.last_result = self.focus_run['maps'][index]['result'].data
+        self._running_settings = self.settings
+        self._count = int(np.isfinite(self.last_result['map']).sum())
+        self.figure.clear()
+        self.axes = self.figure.add_subplot()
+        if hasattr(self, 'colourbar'):
+            self.colourbar = None
+            self._set_colour_controls_enabled(True)
+            self.progress.setRange(0, self.last_result['map'].size)
+            self.toolbar.update()
+        self._image = None
+        self._draw(self.last_result)
+        self.axes.set_title(self.focus_plane.itemText(index))
+        self.canvas.draw_idle()
+
     def _save(self, path):
-        save_map(path, self.last_result, self.settings, self.runtime.backend,
-                 self.panel.workspace.plan.configuration_id, self._state)
+        save_plane(path, self.last_result, self.settings, self.runtime.backend,
+                   self.panel.workspace.plan.configuration_id, self._state, self._export_plot_settings())
         self.result_saved = True
         self.status.setText(f"Saved {self._state} map: {path}")
 
     def save(self):
         if self.busy or self.last_result is None:
             return
+        if self.focus_run is not None:
+            root = QFileDialog.getExistingDirectory(self, "Save retained HORIBA focus stack in folder")
+            if root:
+                try:
+                    path = Path(root) / ('horiba-focus-' + uuid4().hex[:12])
+                    save_stack(path, self.focus_run, self.settings, self.runtime.backend,
+                               self.panel.workspace.plan.configuration_id, self._export_plot_settings())
+                except (OSError, ValueError) as error:
+                    self.status.setText(f"Save failed; retained stack is unchanged: {error}")
+                else:
+                    self.result_saved = True
+                    self.status.setText(f"Saved focus stack: {path}")
+            return
         path, _ = QFileDialog.getSaveFileName(self, "Save HORIBA intensity map", "horiba-map.npz", "NumPy archive (*.npz)")
         if path:
             try:
                 self._save(Path(path).with_suffix(".npz"))
-            except OSError as error:
+            except (OSError, ValueError) as error:
                 self.status.setText(f"Save failed; retained map is unchanged: {error}")

@@ -242,11 +242,18 @@ class LoadSession:
         if kind is None:
             raise AnalysisError(f"Unrecognised numerical schema in {source.name}: {', '.join(data)}")
         if kind == 'map':
-            a = {k: v for k, v in a.items() if k in {'x', 'y', 'mask', 'channels', 'counts', 'rates', 'summed'}}
+            if meta.get('kind') == 'quick-horiba-map':
+                if 'intensity' not in a:
+                    raise AnalysisError('HORIBA map has no CCD intensity array')
+                a = {k: a[k] for k in ('x', 'y', 'mask', 'intensity')}
+            else:
+                a = {k: v for k, v in a.items() if k in {'x', 'y', 'mask', 'channels', 'counts', 'rates', 'summed'}}
         elif kind == 'spectrum':
             a = {k: v for k, v in a.items() if k in {'wavelength', 'intensity', 'raw', 'dark'}}
         else:
             a = {k: v for k, v in a.items() if k in {'x', 'y', 'mask', 'wavelength', 'intensity', 'raw', 'dark'}}
+        if meta.get('kind') == 'quick-horiba-map':
+            meta = {**meta, 'status': meta.get('state', 'unknown')}
         status = meta.get('status', 'completed' if meta.get('complete') is True or meta.get('completed') is True else 'partial' if meta.get('complete') is False else 'unknown')
         return Dataset(label, kind, source, a, meta, synthetic=is_synthetic(meta), status=str(status)).validate()
 

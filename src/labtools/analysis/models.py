@@ -65,7 +65,9 @@ class Dataset:
                         continue
                     if value.ndim not in {2, 3} or value.shape[-2:] != mask.shape:
                         raise AnalysisError(f"Map array {name} does not match the Y/X grid")
-                if not any(n in a for n in ('rates', 'counts', 'summed')):
+                if 'intensity' in a and a['intensity'].shape != mask.shape:
+                    raise AnalysisError('CCD intensity must be a two-dimensional Y/X array')
+                if not any(n in a for n in ('rates', 'counts', 'summed', 'intensity')):
                     raise AnalysisError("Map contains no counts or count rates")
         elif self.kind == 'spectrum':
             w = axis(a['wavelength'], 'Wavelength')
