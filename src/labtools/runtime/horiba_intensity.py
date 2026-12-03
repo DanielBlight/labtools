@@ -168,14 +168,14 @@ class HoribaIntensitySession:
                 self.batch.resources = tuple(set(self.batch.resources) | set(self.workspace._ownership.config.map_resources))
             await acquire(self, settings, SimpleNamespace(is_set=stopped), result,
                           preview=preview, mirror_factory=cube_mirror)
-        except Exception as error:  # noqa: BLE001 - report failure after owned cleanup
+        except Exception as error:
             cleanup_failed = getattr(error, "_labtools_cleanup_failed", False)
             if self.faulted:
                 raise
             try:
                 # Close on the owning loop before a faulted worker refuses new jobs.
                 await self._close_detector()
-            except BaseException as cleanup:  # noqa: BLE001 - preserve both failures
+            except BaseException as cleanup:
                 error._labtools_cleanup_failed = True
                 error.add_note(f"HORIBA disconnect failed: {cleanup!r}")
                 raise error from cleanup
