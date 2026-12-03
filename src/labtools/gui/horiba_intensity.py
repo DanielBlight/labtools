@@ -119,6 +119,12 @@ class HoribaMapControls(QWidget):
         for button in (self.preview_button, self.start_button, self.stop_button):
             row.addWidget(button)
         actions.addLayout(row)
+        self.release_after_map = QCheckBox("Release HORIBA connection after map")
+        self.release_after_map.setToolTip(
+            "Disconnect after a single map or the entire Z focus stack, including after Stop. "
+            "Untick to keep the connection warm. Test exposure is unchanged."
+        )
+        actions.addWidget(self.release_after_map)
         actions.addWidget(self.disconnect_button)
         actions.addWidget(self.save_result_button)
         self.focus_plane = QComboBox()
@@ -229,6 +235,7 @@ class HoribaMapControls(QWidget):
             return
         self.stopping = False
         self._previewing = preview
+        self._auto_release = not preview and self.release_after_map.isChecked()
         self._running_result = result
         self._running_settings = settings
         self._count = 0
@@ -259,22 +266,26 @@ class HoribaMapControls(QWidget):
             self.status.setText("Stopping after the current device operation…")
             self.refresh()
 
-    def disconnect(self, _checked=False, *, switch_to_spad=False):
+    def disconnect(self, _checked=False, *, switch_to_spad=False, after_map=False):
         if self.busy or not self.session.connected:
             return
+        summary = self.status.text() + " " if after_map else ""
         try:
             self.job = self.session.disconnect()
         except RuntimeError as error:
-            self.status.setText(str(error))
+            self.status.setText(f"{summary}HORIBA disconnect could not start: {error}")
             return
+        self._disconnect_summary = summary
         self._switch_to_spad = switch_to_spad
         self.disconnecting = True
-        self.status.setText("Disconnecting HORIBA…")
+        self.status.setText(f"{summary}Disconnecting HORIBA…")
         self.refresh()
         self.timer.start()
 
     def refresh(self):
         state = "Faulted" if self.session.faulted else "Ready / reserved" if self.session.connected else "Disconnected"
+        if self.disconnecting and not self.session.faulted:
+            state = "Disconnecting"
         self.connection.setText(f"{state} | session {self.session.generation} | {self.session.frame_count} frames")
         available = not self.busy and not self.session.faulted
         self.setEnabled(not self.busy)
@@ -282,6 +293,7 @@ class HoribaMapControls(QWidget):
         focus = getattr(self.panel, "focus_controls", None)
         if focus is not None and (self.busy or self.panel.detector_selector.currentIndex() == 1):
             focus.setEnabled(not self.busy)
+        self.release_after_map.setEnabled(not self.busy)
         self.focus_plane.setEnabled(not self.busy)
         self.output_card.setEnabled(not self.busy)
         self.start_button.setEnabled(available)
@@ -371,7 +383,8 @@ class HoribaMapControls(QWidget):
         self.job = None
         if self.disconnecting:
             self.disconnecting = False
-            self.status.setText(f"Disconnect failed: {error}" if error else "Disconnected. Spectrum and SPAD are available.")
+            message = f"Disconnect failed: {error}" if error else "HORIBA disconnected."
+            self.status.setText(self._disconnect_summary + message)
         elif self._previewing and "preview" in result and error is None:
             total, peak, raw = result["preview"]
             axis = result["axis"]
@@ -402,6 +415,7 @@ class HoribaMapControls(QWidget):
                     self._save(path)
                 except (OSError, ValueError) as exc:
                     self.status.setText(f"Autosave failed; retained map can still be saved: {exc}")
+            self._release_finished_map()
         self.refresh()
         if getattr(self, "_switch_to_spad", False):
             self._switch_to_spad = False
@@ -467,7 +481,12 @@ class HoribaMapControls(QWidget):
         if error is not None:
             message += f" {error}"
         self.status.setText(message)
+        self._release_finished_map()
         self.refresh()
+
+    def _release_finished_map(self):
+        if self._auto_release and self.session.connected and not self.session.faulted:
+            self.disconnect(after_map=True)
 
     def _show_focus_plane(self, index):
         if self.busy or self.focus_run is None or not 0 <= index < len(self.focus_run['maps']):

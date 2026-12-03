@@ -251,3 +251,40 @@ def test_horiba_detector_selector_switches_back_to_spad_after_disconnect(window)
     assert panel.detector_selector.currentText() == 'SPAD / IDQ'
     assert horiba.unsaved() and not horiba.session.connected
     assert all(state.owner is None for state in workspace._ownership.status().resources)
+
+
+@pytest.mark.parametrize('focus_stack', [False, True])
+def test_horiba_auto_release_allows_spectrum_without_manual_disconnect(window, focus_stack):
+    app, widget, workspace = window
+    panel = widget.pages['Intensity map']
+    widget.tabs.setCurrentWidget(panel)
+    panel.detector_selector.setCurrentIndex(1)
+    panel.save_results.setChecked(False)
+    focus = panel.focus_controls
+    focus.enabled.setChecked(focus_stack)
+    if focus_stack:
+        token = focus.stage.claim()
+        try:
+            focus.stage.call(token, 'connect')
+        finally:
+            focus.stage.release(token)
+        focus.levels.setText('1, 2')
+    horiba = panel.horiba_map
+    assert not horiba.release_after_map.isChecked()
+    horiba.release_after_map.setChecked(True)
+    horiba.mode.setCurrentIndex(horiba.mode.findData('zero'))
+    horiba.warmup.setValue(0)
+    horiba.start_button.click()
+    assert horiba.busy and not horiba.release_after_map.isEnabled()
+    spin(app, lambda: not horiba.busy)
+    assert not horiba.session.connected
+    assert horiba.connection.text().startswith('Disconnected')
+    assert horiba.unsaved() and horiba.save_result_button.isEnabled()
+    assert all(state.owner is None for state in workspace._ownership.status().resources)
+    if focus_stack:
+        assert len(horiba.focus_run['maps']) == 2
+        assert horiba.focus_run['maps'][1]['result'].data['reused_session']
+    spectrum = widget.pages['Spectrum']
+    widget.tabs.setCurrentWidget(spectrum)
+    spectrum.acquire_spectrum()
+    spin(app, lambda: spectrum.latest_result is not None)

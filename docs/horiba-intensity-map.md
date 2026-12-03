@@ -20,7 +20,11 @@ Scan-only changes do not reopen the connection. Settings that affect the
 spectral readout use a fresh configuration at the next operation.
 
 The HORIBA worker retains the Spectrum/optical-path reservation while warm.
-Choose **Disconnect HORIBA** before Spectrum, Alignment, or Hyperspectral.
+Tick **Release HORIBA connection after map** to hand the detector back after a
+single map or the whole Z focus stack, including after a cooperative Stop.
+Wait for **Disconnected** before starting Spectrum, Alignment, or Hyperspectral.
+The option starts unticked in each workspace window. With it unticked, use
+**Disconnect HORIBA** manually. Test exposure does not trigger auto-release.
 Switching to SPAD also disconnects. The mirror is opened only for a map and
 returned to the reviewed home position at the end. Stop is cooperative; a
 blocked SDK call is not a confirmed hardware abort. Workspace close waits for
