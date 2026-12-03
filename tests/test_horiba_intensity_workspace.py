@@ -122,3 +122,69 @@ def test_shared_worker_reuses_session_and_releases_at_handoff(tmp_path, monkeypa
             settings = workspace.drafts.values['spectrum']
             spectrum = asyncio.run(runtime.facade.acquire(settings))
             assert spectrum.intensity.ndim == 1
+
+
+@pytest.mark.parametrize('primary_error', [ValueError, asyncio.CancelledError, None])
+def test_failed_mirror_home_faults_workspace_before_handoff(tmp_path, monkeypatch, primary_error):
+    from contextlib import nullcontext
+    from types import MethodType
+
+    from labtools.runtime.hardware_workspace import HardwareWorkspace
+    from labtools.runtime.spectrum_worker import SpectrumWorker
+    from labtools.runtime.workspace_mirror import move_manual
+
+    events = []
+
+    @asynccontextmanager
+    async def detector(_workspace, _settings):
+        async def capture(_light, _x, _y):
+            if primary_error is not None:
+                raise primary_error('acquisition failed')
+            return np.arange(2.), np.array([3., 5.])
+
+        try:
+            yield 0., capture
+        finally:
+            events.append('detector closed')
+
+    with SimulatedOperatorSession(PROFILE, preferences_path=tmp_path / 'preferences.json') as workspace:
+        runtime = ensure_operator_spectrum(workspace)
+        runtime.worker.close()
+        runtime.worker = SpectrumWorker(runtime.service, backend='real')
+        runtime.backend = 'real'
+        monkeypatch.setattr(workspace, 'simulation_only', False)
+        monkeypatch.setattr(workspace, 'all_hardware_enabled', True, raising=False)
+        monkeypatch.setattr(workspace, '_hardware_fault', None, raising=False)
+        monkeypatch.setattr(workspace, 'hardware_ready', MethodType(HardwareWorkspace.hardware_ready, workspace), raising=False)
+        home = tuple(workspace.plan.hardware_settings[f'home_{name}_voltage_v'] for name in ('x', 'y'))
+
+        def move(x, y):
+            if (x, y) == home:
+                events.append('home attempted')
+                raise OSError('home failed')
+            events.append('scan move')
+
+        factories = SimpleNamespace(labjack=lambda: nullcontext(None),
+                                    mirror=lambda *_args, **_kwargs: SimpleNamespace(move=move))
+        monkeypatch.setattr(workspace, '_map_transport', SimpleNamespace(_factories=factories), raising=False)
+        monkeypatch.setattr(horiba_intensity, 'real_detector', detector)
+        session = HoribaIntensitySession(runtime)
+        runtime.intensity = session
+        settings = Settings(mode='zero', nx=2, ny=2, settle=0, warmup=0, dark=False)
+        job = session.submit(settings, new_result(settings), preview=False)
+        expected = RuntimeError if primary_error is asyncio.CancelledError else primary_error or OSError
+        with pytest.raises(expected) as caught:
+            job.result(5)
+        assert caught.value._labtools_cleanup_failed
+        assert any('home failed' in note for note in caught.value.__notes__)
+        if primary_error is asyncio.CancelledError:
+            assert isinstance(caught.value.__cause__, asyncio.CancelledError)
+        elif primary_error is not None:
+            assert str(caught.value) == 'acquisition failed'
+        assert events[-2:] == ['home attempted', 'detector closed']
+        assert session.faulted and not session.connected
+        assert runtime.worker.status().state == 'faulted'
+        with pytest.raises(RuntimeError, match='position unconfirmed'):
+            move_manual(workspace, *home)
+        assert events.count('home attempted') == 1
+    assert all(state.owner is None for state in workspace._ownership.status().resources)

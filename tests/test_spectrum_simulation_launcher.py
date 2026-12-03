@@ -15,6 +15,7 @@ from matplotlib.figure import Figure
 from labtools.acquisition.spectrum_service import SpectrumResult
 from labtools.config.spectrum import SpectrumSettings
 from labtools.io.spectrum_records import save_spectrum_result
+from labtools.processing.spectral_binning import bin_spectral_samples
 from labtools.simulation import spectrum
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,6 +95,7 @@ def extracted_method(name):
     namespace = {
         "Path": Path, "SpectrumResult": SpectrumResult, "save_spectrum_result": save_spectrum_result,
         "csv": csv, "traceback": __import__("traceback"),
+        "bin_spectral_samples": bin_spectral_samples,
     }
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), method], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), "actual_gui_method", "exec"), namespace)  # noqa: S102 - execute checked-in method AST in an isolated test namespace
@@ -110,8 +112,11 @@ def test_direct_laser_actions_return_before_hardware_access(name):
 
 @pytest.mark.parametrize("backend", ["simulation", "real"])
 def test_plot_and_exports_have_correct_backend_identity(tmp_path, backend):
-    settings = SpectrumSettings(configuration_id="test", backend=backend, start_nm=500, end_nm=600, preset="syncerity", exposure_s=0.065, gain=0, speed=0, slit_width_mm=0.1)
-    result = SpectrumResult(settings, [500, 600], [10, 20], [10, 20], "none", None)
+    settings = SpectrumSettings(configuration_id="test", backend=backend, start_nm=500, end_nm=600,
+                                preset="syncerity", exposure_s=0.065, gain=0, speed=0,
+                                slit_width_mm=0.1, x_bin_mode="software", x_bin_factor=2)
+    result = SpectrumResult(settings, [500, 525, 550, 575, 600], [1, 2, 3, 4, 5],
+                            [1, 2, 3, 4, 5], "none", None)
     figure = Figure()
     canvas = FigureCanvasAgg(figure)
     axes = figure.subplots()
@@ -124,6 +129,9 @@ def test_plot_and_exports_have_correct_backend_identity(tmp_path, backend):
     )
     extracted_method("_style_empty_axes")(fake)
     extracted_method("_handle_acquire_done")(fake, result)
+    np.testing.assert_array_equal(axes.lines[0].get_xdata(), [512.5, 562.5, 600.])
+    np.testing.assert_array_equal(axes.lines[0].get_ydata(), [3., 7., 5.])
+    assert fake.latest_result is result
     prefix = "synthetic" if backend == "simulation" else "horiba"
     archive = next(tmp_path.glob(prefix + "_*.npz"))
     csv_path = archive.with_suffix(".csv")
@@ -132,7 +140,14 @@ def test_plot_and_exports_have_correct_backend_identity(tmp_path, backend):
     assert first_line.startswith("# SYNTHETIC") == (backend == "simulation")
     assert ("SYNTHETIC" in axes.get_title()) == (backend == "simulation")
     assert ("arbitrary" in axes.get_ylabel()) == (backend == "simulation")
+    rows = list(csv.DictReader(line for line in csv_path.read_text(encoding="utf-8").splitlines()
+                               if not line.startswith("#")))
+    np.testing.assert_array_equal([float(row["wavelength_nm"]) for row in rows], result.wavelength_nm)
+    np.testing.assert_array_equal([float(row["intensity"]) for row in rows], result.intensity)
     with np.load(archive, allow_pickle=False) as data:
+        np.testing.assert_array_equal(data["wavelength_nm"], result.wavelength_nm)
+        np.testing.assert_array_equal(data["intensity"], result.intensity)
+        np.testing.assert_array_equal(data["raw_intensity"], result.raw_intensity)
         assert json.loads(str(data["metadata"].item()))["synthetic_data"] == (backend == "simulation")
 
 
@@ -176,7 +191,13 @@ try:
     for name in ("connect_laser", "turn_laser_on", "turn_laser_off", "set_laser_current"):
         getattr(w,name)()
     assert w.laser is None
+    w.x_bin_mode.setCurrentIndex(w.x_bin_mode.findData("software"))
+    w.x_bin_factor.setCurrentIndex(w.x_bin_factor.findData(2))
     w.acquire_spectrum(); wait(); raw=w.latest_result.intensity.copy()
+    assert len(w.ax.lines[0].get_ydata()) == (len(raw) + 1) // 2 < len(raw)
+    with np.load(next(root.glob("synthetic_*.npz")), allow_pickle=False) as archive:
+        np.testing.assert_array_equal(archive["wavelength_nm"], w.latest_result.wavelength_nm)
+        np.testing.assert_array_equal(archive["intensity"], raw)
     assert "SYNTHETIC" in w.ax.get_title()
     w.capture_reusable_dark(); wait(); dark=w.pre_taken_dark
     assert (root/"dark.npz").exists()

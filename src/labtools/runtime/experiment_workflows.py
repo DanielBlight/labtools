@@ -107,6 +107,8 @@ async def cube_mirror(workspace):
     else:
         from labtools.runtime.workflow_batch import has_owner
 
+        if getattr(workspace, "all_hardware_enabled", False):
+            workspace.hardware_ready()
         if not has_owner(workspace._ownership, "Intensity map"):
             raise PermissionError("Cube mirror requires the map resource lease")
         factories = workspace._map_transport._factories
@@ -137,9 +139,19 @@ async def cube_mirror(workspace):
                 try:
                     await adapter.home()
                 except BaseException as cleanup:
-                    if primary is not None:
-                        primary.add_note(f"Cube mirror home failed: {cleanup!r}")
+                    if isinstance(primary, asyncio.CancelledError):
+                        # A failed home is a fault, not a successful cooperative Stop.
+                        failure = RuntimeError(f"Mirror home failed during cancellation: {cleanup!r}")
                     else:
+                        failure = primary if primary is not None else cleanup
+                    failure._labtools_cleanup_failed = True
+                    failure.add_note(f"Cube mirror home failed: {cleanup!r}")
+                    if getattr(workspace, "all_hardware_enabled", False):
+                        workspace._mirror_last_commanded = None
+                        workspace._hardware_fault = f"Mirror home failed; position unconfirmed: {cleanup!r}"
+                    if isinstance(primary, asyncio.CancelledError):
+                        raise failure from primary
+                    if primary is None:
                         raise
 
 

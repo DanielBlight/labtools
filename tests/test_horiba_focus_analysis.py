@@ -131,3 +131,39 @@ def test_workspace_horiba_start_honours_multiple_z_focus(tmp_path, monkeypatch):
                 app.processEvents()
                 sleep(.01)
             app.processEvents()
+
+
+def test_mixed_folder_horiba_spad_and_spectrum_keep_their_metadata(tmp_path):
+    from labtools.acquisition.spectrum_service import SpectrumResult
+    from labtools.config.spectrum import SpectrumSettings
+    from labtools.io.spectrum_records import save_spectrum_result
+
+    x = y = [0., 1.]
+    mask = [[True, True], [False, True]]
+    ccd = [[-3., 2.], [99., 4.]]
+    np.savez(tmp_path / 'horiba.npz', x_v=x, y_v=y, intensity=ccd, completed_mask=mask,
+             metadata_json=json.dumps({'kind': 'quick-horiba-map', 'backend': 'real', 'state': 'stopped',
+                                       'quantity': 'sum of median channel counts per exposure'}))
+    np.savez(tmp_path / 'intensity_map_complete.npz', x_v=x, y_v=y, completed_mask=mask,
+             summed_count_rate_cps=[[10., 20.], [0., 30.]])
+    (tmp_path / 'intensity_map_metadata.json').write_text(
+        json.dumps({'kind': 'intensity-map', 'backend': 'real', 'complete': True}), encoding='utf-8')
+    (tmp_path / 'spectrum_metadata.json').write_text(
+        json.dumps({'kind': 'dark', 'schema_version': 99, 'backend': 'simulation'}), encoding='utf-8')
+    settings = SpectrumSettings(configuration_id='test', backend='real', start_nm=500, end_nm=600,
+                                preset='syncerity', exposure_s=.065, gain=0, speed=0, slit_width_mm=.1)
+    save_spectrum_result(tmp_path / 'spectrum.npz', SpectrumResult(settings, [500, 600], [1, 2],
+                                                                  [1, 2], 'none', None))
+    (tmp_path / 'metadata.json').write_text(
+        json.dumps({'backend': 'simulation', 'schema_version': 99}), encoding='utf-8')
+    root = LoadSession().load(tmp_path)
+    horiba, spad, spectrum = (next(node for node in root.children if node.source.stem == name)
+                              for name in ('horiba', 'intensity_map_complete', 'spectrum'))
+    assert horiba.status == 'stopped' and spad.status == 'completed'
+    assert not any(node.synthetic for node in (horiba, spad, spectrum))
+    assert spectrum.kind == 'spectrum' and spectrum.metadata['schema_version'] == 1
+    assert horiba.metadata['quantity'] == 'sum of median channel counts per exposure'
+    np.testing.assert_equal(horiba.arrays['mask'], mask)
+    np.testing.assert_equal(map_values(horiba, PlotState()), [[-3., 2.], [np.nan, 4.]])
+    np.testing.assert_equal(map_values(spad, PlotState()), [[10., 20.], [np.nan, 30.]])
+    assert quantity_key(horiba, PlotState()) != quantity_key(spad, PlotState())

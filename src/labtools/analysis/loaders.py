@@ -177,11 +177,42 @@ class LoadSession:
                 if not isinstance(value, dict):
                     raise AnalysisError("Embedded metadata must be an object")
                 meta.update(value)
-        for name in ('metadata.json', 'intensity_map_metadata.json', 'hyperspectral_metadata.json', 'spectrum_metadata.json'):
-            sidecar = path.parent / name
-            if sidecar.exists():
-                meta.update(read_json(sidecar))
-        return meta
+        # Select a legacy sidecar by numerical schema rather than parent directory.
+        # These writers embed their complete acquisition metadata in the archive.
+        if meta.get('kind') in {'quick-horiba-map', 'spectrum', 'dark'}:
+            return meta
+        has_grid = any(key in arrays for key in ALIASES['x']) and any(key in arrays for key in ALIASES['y'])
+        has_wavelength = any(key in arrays for key in ALIASES['wavelength'])
+        if has_grid and has_wavelength:
+            legacy = 'hyperspectral_metadata.json'
+        elif has_grid and any(key in arrays for group in ('rates', 'counts', 'summed') for key in ALIASES[group]):
+            legacy = 'intensity_map_metadata.json'
+        elif has_wavelength and not has_grid:
+            legacy = 'spectrum_metadata.json'
+        else:
+            legacy = None
+        if not arrays:  # Legacy CSVs have no embedded metadata or array schema here.
+            if path.name == 'intensity_map_points.csv':
+                legacy = 'intensity_map_metadata.json'
+            elif 'spectrum' in path.stem.lower():
+                legacy = 'spectrum_metadata.json'
+        fallback = {}
+        # An untyped folder sidecar is only a fallback for older, metadata-free files.
+        generic = path.parent / 'metadata.json'
+        if not meta and generic.is_file() and (legacy is None or not (path.parent / legacy).is_file()):
+            fallback.update(read_json(generic))
+        if legacy is not None:
+            sidecar = path.parent / legacy
+            if sidecar.is_file():
+                supplementary = read_json(sidecar)
+                # Self-describing archives cannot inherit identity or provenance from peers.
+                if meta:
+                    supplementary = {key: value for key, value in supplementary.items()
+                                     if key not in {'kind', 'backend', 'synthetic', 'synthetic_data',
+                                                    'simulation_only', 'settings', 'quantity', 'units',
+                                                    'unit', 'axis_unit', 'schema_version', 'provenance'}}
+                fallback.update(supplementary)
+        return {**fallback, **meta}
 
     def _npz(self, path):
         data = self.archive(path)
@@ -404,6 +435,10 @@ class LoadSession:
                 meta[name] = read_json(path / name)
         node = Dataset(path.name, 'group', path, metadata=meta, synthetic=is_synthetic(meta))
         self._append_folder_children(node, path)
+        if node.children:
+            # A directory can collect outputs from multiple sessions. Untyped folder
+            # metadata must not turn every self-describing child into synthetic data.
+            node.synthetic = all(child.synthetic for child in node.children)
         return node if node.children or meta else None
 
     def _csv(self, path):
