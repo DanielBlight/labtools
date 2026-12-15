@@ -27,7 +27,7 @@ from labtools.gui.compact_plot import repair_plot_geometry
 from labtools.gui.retained_run_controls import allow_replacement
 from labtools.gui.workspace_studio import add_card, install_map_colour_limits
 from labtools.runtime.horiba_focus import HoribaFocusJob, save_plane, save_stack
-from labtools.runtime.horiba_intensity import HoribaIntensitySession
+from labtools.runtime.horiba_intensity import HoribaIntensitySession, MapDisconnectError
 from labtools.runtime.operator_spectrum import ensure_operator_spectrum
 from labtools.visualisation.intensity_map import (
     MIRROR_Y_PER_X_SCALE,
@@ -223,19 +223,19 @@ class HoribaMapControls(QWidget):
             self._auto_root = Path(root)
         settings = self.snapshot()
         result = new_result(settings)
+        auto_release = not preview and self.release_after_map.isChecked()
         try:
             focus = getattr(self.panel, "focus_controls", None)
             if not preview and focus is not None and focus.enabled.isChecked():
                 self.job = HoribaFocusJob(self.session, focus.stage, focus.plan(), settings,
-                                          self._auto_root, self._export_plot_settings())
+                                          self._auto_root, self._export_plot_settings(), auto_release=auto_release)
             else:
-                self.job = self.session.submit(settings, result, preview=preview)
+                self.job = self.session.submit(settings, result, preview=preview, auto_release=auto_release)
         except (ValueError, RuntimeError, OSError) as error:
             self.status.setText(str(error))
             return
         self.stopping = False
         self._previewing = preview
-        self._auto_release = not preview and self.release_after_map.isChecked()
         self._running_result = result
         self._running_settings = settings
         self._count = 0
@@ -266,19 +266,17 @@ class HoribaMapControls(QWidget):
             self.status.setText("Stopping after the current device operation…")
             self.refresh()
 
-    def disconnect(self, _checked=False, *, switch_to_spad=False, after_map=False):
+    def disconnect(self, _checked=False, *, switch_to_spad=False):
         if self.busy or not self.session.connected:
             return
-        summary = self.status.text() + " " if after_map else ""
         try:
             self.job = self.session.disconnect()
         except RuntimeError as error:
-            self.status.setText(f"{summary}HORIBA disconnect could not start: {error}")
+            self.status.setText(f"HORIBA disconnect could not start: {error}")
             return
-        self._disconnect_summary = summary
         self._switch_to_spad = switch_to_spad
         self.disconnecting = True
-        self.status.setText(f"{summary}Disconnecting HORIBA…")
+        self.status.setText("Disconnecting HORIBA…")
         self.refresh()
         self.timer.start()
 
@@ -384,7 +382,7 @@ class HoribaMapControls(QWidget):
         if self.disconnecting:
             self.disconnecting = False
             message = f"Disconnect failed: {error}" if error else "HORIBA disconnected."
-            self.status.setText(self._disconnect_summary + message)
+            self.status.setText(message)
         elif self._previewing and "preview" in result and error is None:
             total, peak, raw = result["preview"]
             axis = result["axis"]
@@ -400,6 +398,11 @@ class HoribaMapControls(QWidget):
             self.status.setText(f"Drive {result['actual']:.3f} nm · peak raw {peak:.6g} · summed {total:.6g}. "
                                 "Check for clipping before mapping.")
         else:
+            disconnect_error = error if isinstance(error, MapDisconnectError) else None
+            acquisition_error = None if disconnect_error is not None else error
+            state = "failed" if acquisition_error else "stopped" if count < result["map"].size else "complete"
+            if self._previewing:
+                state = "failed" if acquisition_error else "stopped"
             if count:
                 self.last_result = result
                 self.focus_run = None
@@ -407,15 +410,22 @@ class HoribaMapControls(QWidget):
                 self.focus_plane.hide()
                 self.settings = self._running_settings
                 self.result_saved = False
-                self._state = "failed" if error else "stopped" if self.stopping else "complete"
-            self.status.setText(f"Failed: {error}" if error else f"{'Stopped' if self.stopping else 'Complete'}: {count} pixels.")
+                self._state = state
+            pixels = "pixel" if count == 1 else "pixels"
+            message = f"{state.capitalize()}: {count} {pixels}."
+            if acquisition_error is not None:
+                message += f" {acquisition_error}"
+            if disconnect_error is not None:
+                message += f" Disconnect failed: {disconnect_error}."
             if count and self._auto_root is not None:
                 try:
                     path = self.session.output_folder(self._auto_root) / "map.npz"
                     self._save(path)
-                except (OSError, ValueError) as exc:
-                    self.status.setText(f"Autosave failed; retained map can still be saved: {exc}")
-            self._release_finished_map()
+                except Exception as exc:  # noqa: BLE001 - report export failure without losing the map
+                    message += f" Autosave failed; retained map can still be saved: {exc}"
+                else:
+                    message += f" Saved: {path}"
+            self.status.setText(message)
         self.refresh()
         if getattr(self, "_switch_to_spad", False):
             self._switch_to_spad = False
@@ -479,14 +489,13 @@ class HoribaMapControls(QWidget):
         if job.saved_path is not None:
             message += f" Saved: {job.saved_path}"
         if error is not None:
-            message += f" {error}"
+            message += f" Acquisition or motion cleanup failed: {error}"
+        if job.save_error is not None:
+            message += f" Autosave failed; retained stack can still be saved: {job.save_error}"
+        if job.disconnect_error is not None:
+            message += f" Disconnect failed: {job.disconnect_error}."
         self.status.setText(message)
-        self._release_finished_map()
         self.refresh()
-
-    def _release_finished_map(self):
-        if self._auto_release and self.session.connected and not self.session.faulted:
-            self.disconnect(after_map=True)
 
     def _show_focus_plane(self, index):
         if self.busy or self.focus_run is None or not 0 <= index < len(self.focus_run['maps']):
@@ -510,7 +519,6 @@ class HoribaMapControls(QWidget):
         save_plane(path, self.last_result, self.settings, self.runtime.backend,
                    self.panel.workspace.plan.configuration_id, self._state, self._export_plot_settings())
         self.result_saved = True
-        self.status.setText(f"Saved {self._state} map: {path}")
 
     def save(self):
         if self.busy or self.last_result is None:
@@ -522,7 +530,7 @@ class HoribaMapControls(QWidget):
                     path = Path(root) / ('horiba-focus-' + uuid4().hex[:12])
                     save_stack(path, self.focus_run, self.settings, self.runtime.backend,
                                self.panel.workspace.plan.configuration_id, self._export_plot_settings())
-                except (OSError, ValueError) as error:
+                except Exception as error:  # noqa: BLE001 - keep the stack retryable
                     self.status.setText(f"Save failed; retained stack is unchanged: {error}")
                 else:
                     self.result_saved = True
@@ -531,6 +539,9 @@ class HoribaMapControls(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "Save HORIBA intensity map", "horiba-map.npz", "NumPy archive (*.npz)")
         if path:
             try:
-                self._save(Path(path).with_suffix(".npz"))
-            except (OSError, ValueError) as error:
+                path = Path(path).with_suffix(".npz")
+                self._save(path)
+            except Exception as error:  # noqa: BLE001 - keep the map retryable
                 self.status.setText(f"Save failed; retained map is unchanged: {error}")
+            else:
+                self.status.setText(f"Saved {self._state} map: {path}")

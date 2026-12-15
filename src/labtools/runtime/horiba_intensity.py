@@ -14,6 +14,10 @@ from labtools.runtime.experiment_workflows import cube_mirror, unique_directory
 from labtools.runtime.workflow_batch import Batch
 
 
+class MapDisconnectError(RuntimeError):
+    """Auto-release failed after the map acquisition finished."""
+
+
 class HoribaIntensitySession:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -69,7 +73,7 @@ class HoribaIntensitySession:
         if not self.connected and not self.faulted:
             self._release()
 
-    def submit(self, settings, result, *, preview, stack_reserved=False):
+    def submit(self, settings, result, *, preview, stack_reserved=False, auto_release=False):
         self.validate(settings)
         ws = self.workspace
         fresh = self.batch is None
@@ -79,9 +83,22 @@ class HoribaIntensitySession:
         try:
             if not preview and not stack_reserved:
                 mirror_lease = self._reserve_scan()
+
+            async def operation(stopped):
+                error = await self._run(settings, result, preview, stopped, mirror_lease)
+                # _run has exited the mirror context and released its scan lease.
+                if auto_release and not preview and not stack_reserved and self.connected and not self.faulted:
+                    try:
+                        await self._disconnect(stopped)
+                    except Exception as exc:
+                        # Propagate to the worker so real cleanup failures still fault it.
+                        failure = MapDisconnectError(str(exc))
+                        failure._labtools_cleanup_failed = True
+                        raise failure from exc
+                return error
+
             return self.runtime.worker._submit(
-                "HORIBA intensity", "test exposure" if preview else "intensity map",
-                lambda stopped: self._run(settings, result, preview, stopped, mirror_lease),
+                "HORIBA intensity", "test exposure" if preview else "intensity map", operation,
             )
         except BaseException:
             if mirror_lease is not None:

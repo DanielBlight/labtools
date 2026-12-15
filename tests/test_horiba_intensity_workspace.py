@@ -114,7 +114,10 @@ def test_shared_worker_reuses_session_and_releases_at_handoff(tmp_path, monkeypa
         changed = replace(settings, slit=.1)
         assert session.submit(changed, new_result(changed), preview=True).result(5) is None
         assert session.generation == 2 and seen.count('open') == 2
-        session.disconnect().result(5)
+        auto = new_result(changed)
+        assert session.submit(changed, auto, preview=False, auto_release=True).result(5) is None
+        assert auto['reused_session'] and not session.connected
+        assert seen[-2:] == ['home', 'close']
         assert seen.count('close') == 2 and len(loops) == len(worker_threads) == 1
         assert all(state.owner is None for state in workspace._ownership.status().resources)
         # Ordinary Spectrum still uses the same worker after the optical reservation is released.
@@ -124,8 +127,10 @@ def test_shared_worker_reuses_session_and_releases_at_handoff(tmp_path, monkeypa
             assert spectrum.intensity.ndim == 1
 
 
-@pytest.mark.parametrize('primary_error', [ValueError, asyncio.CancelledError, None])
-def test_failed_mirror_home_faults_workspace_before_handoff(tmp_path, monkeypatch, primary_error):
+@pytest.mark.parametrize(('primary_error', 'close_fails'), [
+    (ValueError, False), (asyncio.CancelledError, False), (None, False), (None, True),
+])
+def test_failed_map_cleanup_faults_workspace_before_handoff(tmp_path, monkeypatch, primary_error, close_fails):
     from contextlib import nullcontext
     from types import MethodType
 
@@ -146,6 +151,8 @@ def test_failed_mirror_home_faults_workspace_before_handoff(tmp_path, monkeypatc
             yield 0., capture
         finally:
             events.append('detector closed')
+            if close_fails:
+                raise OSError('detector close failed')
 
     with SimulatedOperatorSession(PROFILE, preferences_path=tmp_path / 'preferences.json') as workspace:
         runtime = ensure_operator_spectrum(workspace)
@@ -161,7 +168,9 @@ def test_failed_mirror_home_faults_workspace_before_handoff(tmp_path, monkeypatc
         def move(x, y):
             if (x, y) == home:
                 events.append('home attempted')
-                raise OSError('home failed')
+                if not close_fails:
+                    raise OSError('home failed')
+                return
             events.append('scan move')
 
         factories = SimpleNamespace(labjack=lambda: nullcontext(None),
@@ -171,12 +180,21 @@ def test_failed_mirror_home_faults_workspace_before_handoff(tmp_path, monkeypatc
         session = HoribaIntensitySession(runtime)
         runtime.intensity = session
         settings = Settings(mode='zero', nx=2, ny=2, settle=0, warmup=0, dark=False)
-        job = session.submit(settings, new_result(settings), preview=False)
-        expected = RuntimeError if primary_error is asyncio.CancelledError else primary_error or OSError
+        result = new_result(settings)
+        job = session.submit(settings, result, preview=False, auto_release=True)
+        if close_fails:
+            expected = horiba_intensity.MapDisconnectError
+        else:
+            expected = RuntimeError if primary_error is asyncio.CancelledError else primary_error or OSError
         with pytest.raises(expected) as caught:
             job.result(5)
         assert caught.value._labtools_cleanup_failed
-        assert any('home failed' in note for note in caught.value.__notes__)
+        if close_fails:
+            assert str(caught.value) == 'detector close failed'
+            np.testing.assert_equal(result['map'], np.full((2, 2), 8.))
+            assert session.batch is not None
+        else:
+            assert any('home failed' in note for note in caught.value.__notes__)
         if primary_error is asyncio.CancelledError:
             assert isinstance(caught.value.__cause__, asyncio.CancelledError)
         elif primary_error is not None:
@@ -184,7 +202,8 @@ def test_failed_mirror_home_faults_workspace_before_handoff(tmp_path, monkeypatc
         assert events[-2:] == ['home attempted', 'detector closed']
         assert session.faulted and not session.connected
         assert runtime.worker.status().state == 'faulted'
-        with pytest.raises(RuntimeError, match='position unconfirmed'):
-            move_manual(workspace, *home)
+        if not close_fails:
+            with pytest.raises(RuntimeError, match='position unconfirmed'):
+                move_manual(workspace, *home)
         assert events.count('home attempted') == 1
     assert all(state.owner is None for state in workspace._ownership.status().resources)

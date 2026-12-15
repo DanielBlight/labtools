@@ -167,3 +167,79 @@ def test_mixed_folder_horiba_spad_and_spectrum_keep_their_metadata(tmp_path):
     np.testing.assert_equal(map_values(horiba, PlotState()), [[-3., 2.], [np.nan, 4.]])
     np.testing.assert_equal(map_values(spad, PlotState()), [[10., 20.], [np.nan, 30.]])
     assert quantity_key(horiba, PlotState()) != quantity_key(spad, PlotState())
+
+
+@pytest.mark.parametrize('stop', [False, True])
+def test_focus_releases_before_export_and_keeps_outcomes_separate(tmp_path, monkeypatch, stop):
+    from contextlib import asynccontextmanager
+    from threading import get_ident
+
+    from labtools.runtime import horiba_focus, horiba_intensity
+
+    events = []
+    detector = horiba_intensity.simulated_detector
+    save_stack = horiba_focus.save_stack
+
+    @asynccontextmanager
+    async def traced_detector(workspace, settings):
+        events.append(('open', get_ident()))
+        async with detector(workspace, settings) as value:
+            yield value
+        events.append(('close', get_ident()))
+        if not stop:
+            raise OSError('detector disconnect failed')
+
+    monkeypatch.setattr(horiba_intensity, 'simulated_detector', traced_detector)
+    stage = SampleStage(simulated=True, realtime=False)
+    try:
+        token = stage.claim()
+        try:
+            stage.call(token, 'connect')
+        finally:
+            stage.release(token)
+        with SimulatedOperatorSession(PROFILE, preferences_path=tmp_path / 'preferences.json') as workspace:
+            runtime = ensure_operator_spectrum(workspace)
+            session = HoribaIntensitySession(runtime)
+            runtime.intensity = session
+            if stop:
+                stage_call = stage.call
+
+                def stop_after_first_plane(token, command, **kwargs):
+                    result = stage_call(token, command, **kwargs)
+                    if command == 'read' and session.frame_count >= 12:
+                        stage.request_stop()
+                    return result
+
+                monkeypatch.setattr(stage, 'call', stop_after_first_plane)
+
+            def export(*args):
+                events.append(('export', get_ident()))
+                assert not session.connected and not stage.busy
+                if stop:
+                    raise OSError('PNG failed')
+                return save_stack(*args)
+
+            monkeypatch.setattr(horiba_focus, 'save_stack', export)
+            settings = Settings(mode='zero', nx=2, ny=2, settle=0, warmup=0, dark=False)
+            job = HoribaFocusJob(session, stage, FocusPlan((1., 2.)), settings, tmp_path,
+                                 PlotSettings(), auto_release=True)
+            job.future.result(timeout=12)
+            assert job.result() is None
+            assert [name for name, _ in events] == ['open', 'close', 'export']
+            assert events[0][1] == events[1][1] != events[2][1]
+            assert job.run['status'] == ('stopped' if stop else 'completed')
+            assert len(job.run['maps']) == (1 if stop else 2)
+            if stop:
+                assert str(job.save_error) == 'PNG failed'
+                assert job.saved_path is None and job.disconnect_error is None
+                assert all(resource.owner is None for resource in workspace._ownership.status().resources)
+                path = save_stack(tmp_path / 'retry', job.run, settings, runtime.backend,
+                                  workspace.plan.configuration_id)
+                values = job.run['maps'][0]['result'].data['map']
+                np.testing.assert_equal(map_values(LoadSession().load(path).children[0], PlotState()), values)
+            else:
+                assert str(job.disconnect_error) == 'detector disconnect failed' and session.faulted
+                assert session.batch is not None  # Keep the reservation after a failed close.
+                assert job.save_error is None and (job.saved_path / 'map-0002.png').is_file()
+    finally:
+        stage.shutdown()

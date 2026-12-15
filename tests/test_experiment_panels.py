@@ -12,7 +12,7 @@ from matplotlib.colors import LogNorm
 pytest.importorskip("PyQt6.QtWidgets", exc_type=ImportError)
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QFormLayout, QMessageBox
+from PyQt6.QtWidgets import QApplication, QFileDialog, QFormLayout, QMessageBox
 
 from labtools.gui.native_workspace import create_window
 from labtools.runtime.session import ResourceBusyError
@@ -288,3 +288,78 @@ def test_horiba_auto_release_allows_spectrum_without_manual_disconnect(window, f
     widget.tabs.setCurrentWidget(spectrum)
     spectrum.acquire_spectrum()
     spin(app, lambda: spectrum.latest_result is not None)
+
+
+@pytest.mark.parametrize('stop', [False, True])
+def test_horiba_single_map_reports_acquisition_save_and_disconnect_separately(window, tmp_path, monkeypatch, stop):
+    from contextlib import asynccontextmanager
+
+    from labtools.runtime import horiba_focus, horiba_intensity
+
+    app, widget, workspace = window
+    panel = widget.pages['Intensity map']
+    widget.tabs.setCurrentWidget(panel)
+    panel.detector_selector.setCurrentIndex(1)
+    panel.focus_controls.enabled.setChecked(False)
+    panel.save_results.setChecked(True)
+    panel.output_root.setText(str(tmp_path / 'maps'))
+    horiba = panel.horiba_map
+    horiba.release_after_map.setChecked(True)
+    horiba.mode.setCurrentIndex(horiba.mode.findData('zero'))
+    horiba.warmup.setValue(0)
+    detector = horiba_intensity.simulated_detector
+    acquire = horiba_intensity.acquire
+    plot = horiba_focus.plot_intensity_map
+    exports = []
+
+    @asynccontextmanager
+    async def detector_with_close_error(*args):
+        async with detector(*args) as value:
+            yield value
+        raise OSError('injected close failure')
+
+    async def stop_after_first_pixel(session, settings, cancel, result, **kwargs):
+        await acquire(session, settings, SimpleNamespace(
+            is_set=lambda: cancel.is_set() or np.isfinite(result['map']).any(),
+        ), result, **kwargs)
+
+    def plot_after_release(*args, **kwargs):
+        exports.append(not horiba.session.connected)
+        assert horiba.runtime.worker.status().state == 'available'
+        if stop:
+            assert all(resource.owner is None for resource in workspace._ownership.status().resources)
+            raise OSError('injected PNG failure')
+        return plot(*args, **kwargs)
+
+    if stop:
+        monkeypatch.setattr(horiba_intensity, 'acquire', stop_after_first_pixel)
+    else:
+        monkeypatch.setattr(horiba_intensity, 'simulated_detector', detector_with_close_error)
+    monkeypatch.setattr(horiba_focus, 'plot_intensity_map', plot_after_release)
+    horiba.start_button.click()
+    spin(app, lambda: not horiba.busy)
+    assert exports == [True]
+    assert horiba._state == ('stopped' if stop else 'complete')
+    values = horiba.last_result['map'].copy()
+    assert np.isfinite(values).sum() == (1 if stop else 4)
+    if stop:
+        assert 'Stopped: 1 pixel.' in horiba.status.text()
+        assert 'Autosave failed' in horiba.status.text()
+        assert horiba.unsaved() and horiba.save_result_button.isEnabled()
+        assert not list((tmp_path / 'maps').rglob('map.npz'))
+        retry = tmp_path / 'retry.npz'
+        monkeypatch.setattr(horiba_focus, 'plot_intensity_map', plot)
+        monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *_: (str(retry), ''))
+        horiba.save()
+        assert horiba.result_saved and retry.with_suffix('.png').is_file()
+        with np.load(retry) as archive:
+            np.testing.assert_equal(archive['intensity'], values)
+    else:
+        assert 'Complete: 4 pixels.' in horiba.status.text()
+        assert 'Disconnect failed: injected close failure' in horiba.status.text()
+        assert 'Saved:' in horiba.status.text()
+        assert horiba.result_saved and horiba.session.faulted
+        path, = (tmp_path / 'maps').rglob('map.npz')
+        assert path.with_suffix('.png').is_file()
+        with np.load(path) as archive:
+            np.testing.assert_equal(archive['intensity'], values)

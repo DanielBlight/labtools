@@ -81,7 +81,7 @@ def save_stack(path, run, settings, backend, configuration, plot_settings=None):
 
 
 class HoribaFocusJob:
-    def __init__(self, session, stage, plan, settings, output, plot_settings):
+    def __init__(self, session, stage, plan, settings, output, plot_settings, *, auto_release=False):
         base = session.workspace.plan.map_config
         plan.validate()
         if settings.nx * settings.ny * len(plan.voltages) * plan.sweeps > 250_000:
@@ -102,10 +102,12 @@ class HoribaFocusJob:
         self.run = None
         self.current = None
         self.saved_path = None
+        self.save_error = None
+        self.disconnect_error = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='horiba-focus')
         try:
             self.future = self.executor.submit(self._run, session, stage, token, lease, plan, config,
-                                               settings, output, plot_settings)
+                                               settings, output, plot_settings, auto_release)
         except BaseException:
             self.executor.shutdown(wait=False)
             try:
@@ -126,7 +128,7 @@ class HoribaFocusJob:
         finally:
             self.executor.shutdown()
 
-    def _run(self, session, stage, token, lease, plan, config, settings, output, plot_settings):
+    def _run(self, session, stage, token, lease, plan, config, settings, output, plot_settings, auto_release):
         def retain(run):
             self.run = run
 
@@ -164,18 +166,28 @@ class HoribaFocusJob:
                 self.run['active'] = None
         finally:
             try:
-                session.release_stack(lease)
-            finally:
-                stage.release(token)
+                try:
+                    session.release_stack(lease)
+                finally:
+                    stage.release(token)
+            except Exception as exc:  # noqa: BLE001 - preserve the primary failure and retained planes
+                if error is None:
+                    error = exc
+                else:
+                    error.add_note(f'Focus stack ownership cleanup also failed: {exc}')
+            else:
+                if auto_release and session.connected and not session.faulted:
+                    try:
+                        # Submit on the detector's owning worker, not the stack coordinator.
+                        session.disconnect().result()
+                    except Exception as exc:  # noqa: BLE001 - report worker failure separately from export
+                        self.disconnect_error = exc
         measured = self.run and any(np.isfinite(entry['result'].data['map']).any() for entry in self.run['maps'])
         if output is not None and measured:
             try:
                 path = Path(output) / ('horiba-focus-' + uuid4().hex[:12])
                 self.saved_path = save_stack(path, self.run, settings, session.runtime.backend,
                                              session.workspace.plan.configuration_id, plot_settings)
-            except (OSError, ValueError) as exc:
-                if error is None:
-                    error = exc
-                else:
-                    error.add_note(f'Focus stack saving also failed: {exc}')
+            except Exception as exc:  # noqa: BLE001 - report export failure without losing retained planes
+                self.save_error = exc
         return error
