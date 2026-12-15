@@ -122,7 +122,7 @@ class SpectrumService:
     """One acquisition path for real/synthetic range backends.
 
     Cancellation is cooperative before opening and after a complete backend
-    operation. It does not abort a native call or add per-frame cancellation.
+    operation, and between exposures on the live range path. It does not abort a native call.
     Context cleanup completes before a cancellation/error escapes.
     """
 
@@ -260,6 +260,7 @@ class SpectrumService:
         dark_mode: str = "none",
         dark: DarkRecord | None = None,
         cancel_requested: Callable[[], bool] | None = None,
+        publish_frame: Callable[[int, int, float, int, np.ndarray, np.ndarray], None] | None = None,
     ) -> SpectrumResult:
         settings.validate()
         if dark_mode not in {"none", "per_center", "per_frame", "pre_taken"}:
@@ -274,16 +275,29 @@ class SpectrumService:
             raise ValueError("Supply a dark only for pre_taken mode")
         self._cancel(cancel_requested)
         async with self._backend_factory(settings) as backend:
+            acquire_live = getattr(backend, "acquire_live", None)
+            live = publish_frame is not None and acquire_live is not None
             if dark_mode == "pre_taken" and dark.segments:
+                if live:
+                    x, y = await acquire_live(
+                        "none", dark_segments=dark.segments,
+                        publish_frame=publish_frame, cancel_requested=cancel_requested,
+                    )
+                    self._cancel(cancel_requested)
+                    return SpectrumResult(settings, x, y, None, dark_mode, dark.record_id)
                 acquire_with_dark = getattr(backend, "acquire_with_dark", None)
                 if acquire_with_dark is None:
                     raise ValueError("Configured backend cannot apply a per-centre reusable dark")
                 x, y = await acquire_with_dark(dark.segments)
                 self._cancel(cancel_requested)
                 return SpectrumResult(settings, x, y, None, dark_mode, dark.record_id)
-            x, y = await backend.acquire(
-                "none" if dark_mode == "pre_taken" else dark_mode
-            )
+            backend_mode = "none" if dark_mode == "pre_taken" else dark_mode
+            if live:
+                x, y = await acquire_live(
+                    backend_mode, publish_frame=publish_frame, cancel_requested=cancel_requested,
+                )
+            else:
+                x, y = await backend.acquire(backend_mode)
             self._cancel(cancel_requested)
             # Validate/copy before subtraction; never mutate caller/backend arrays.
             raw = SpectrumResult(settings, x, y, y, "none", None)

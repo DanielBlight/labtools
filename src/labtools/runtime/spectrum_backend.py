@@ -78,7 +78,10 @@ async def open_real_range(
             async def acquire_with_dark(self, segments):
                 return await self.acquire("none", dark_segments=segments)
 
-            async def acquire(self, dark_mode: str, *, dark_segments=()) -> tuple[np.ndarray, np.ndarray]:
+            async def acquire_live(self, dark_mode, *, dark_segments=(), **live):
+                return await self.acquire(dark_mode, dark_segments=dark_segments, **live)
+
+            async def acquire(self, dark_mode: str, *, dark_segments=(), **live) -> tuple[np.ndarray, np.ndarray]:
                 return await get_range_spectrum(
                     spec,
                     settings.start_nm,
@@ -87,6 +90,7 @@ async def open_real_range(
                     n_frames=settings.n_frames,
                     mode=settings.combine_mode,
                     dark_mode=dark_mode,
+                    **live,
                     **({"dark_segments": dark_segments} if dark_segments else {}),
                     **({"stitcher": stitcher} if stitcher is not None else {}),
                 )

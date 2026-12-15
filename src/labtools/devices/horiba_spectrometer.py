@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from typing import ClassVar, Self
 
 import numpy as np
@@ -589,6 +590,9 @@ class HoribaSpectrometer:
         mode: str = "single",
         k_sigma: float = 3.0,
         dark_frame_mode: str = "none",
+        *,
+        publish_frame: Callable[[int, np.ndarray, np.ndarray], None] | None = None,
+        cancel_requested: Callable[[], bool] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Acquire a spectrum from the CCD.
 
@@ -646,6 +650,14 @@ class HoribaSpectrometer:
         if mode in ("median", "sigma_clip") and n_frames < 3:
             raise ValueError(f"n_frames must be >= 3 for mode={mode!r}.")
 
+        if n_frames < 1:
+            raise ValueError("n_frames must be at least 1.")
+
+        def check_cancel():
+            if cancel_requested is not None and cancel_requested():
+                raise asyncio.CancelledError("Spectrum acquisition cancelled")
+
+        check_cancel()
         if exposure_time is not None:
             await self.set_exposure_time(exposure_time)
         elif self._exposure_time is None:
@@ -656,18 +668,35 @@ class HoribaSpectrometer:
         if not await self.ccd.get_acquisition_ready():
             raise RuntimeError("CCD not ready for acquisition.")
 
+        check_cancel()
         if dark_frame_mode == "single":
             _, dark = await self._acquire_single(open_shutter=False)
-
         frames = []
-        for _ in range(n_frames):
+        mean = axis = None
+        for index in range(1, n_frames + 1):
+            check_cancel()
             if dark_frame_mode == "per_frame":
                 _, dark = await self._acquire_single(open_shutter=False)
+                check_cancel()
             x_data, y_data = await self._acquire_single(open_shutter=True)
+            check_cancel()
             if dark_frame_mode in {"single", "per_frame"}:
                 y_data = y_data - dark
-            frames.append(y_data)
-
+            if mode != "mean":
+                frames.append(y_data)
+                continue
+            if mean is None:
+                axis, mean = x_data.copy(), y_data.copy()
+            else:
+                if axis.shape != x_data.shape or not np.allclose(
+                    axis, x_data, rtol=0.0, atol=1e-8
+                ):
+                    raise RuntimeError("Wavelength grid changed during frame averaging")
+                mean += (y_data - mean) / index
+            if publish_frame is not None:
+                publish_frame(index, axis.copy(), mean.copy())
+        if mode == "mean":
+            return axis, mean
         return x_data, combine_frames(frames, mode, k_sigma)
 
     async def get_dark_spectrum(
@@ -691,11 +720,19 @@ class HoribaSpectrometer:
 
         frames: list[np.ndarray] = []
         x_data = np.empty(0, dtype=float)
-        for _ in range(n_frames):
+        mean = None
+        for index in range(1, n_frames + 1):
             x_data, y_data = await self._acquire_single(open_shutter=False)
-            frames.append(y_data)
-
-        return x_data, combine_frames(frames, mode, k_sigma)
+            if mode == "mean":
+                if mean is None:
+                    mean = y_data.copy()
+                else:
+                    if mean.shape != y_data.shape:
+                        raise RuntimeError("Dark frame shape changed during averaging")
+                    mean += (y_data - mean) / index
+            else:
+                frames.append(y_data)
+        return x_data, mean if mode == "mean" else combine_frames(frames, mode, k_sigma)
 
     async def configure_alignment_image(self) -> None:
         roi = dict(self._preset["roi"])

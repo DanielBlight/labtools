@@ -82,7 +82,7 @@ class SpectrumWorker:
     """Own one lazy thread/loop and reject concurrent complete service jobs.
 
     Cancellation is cooperative at the existing SpectrumService boundaries: before
-    opening and after one complete backend operation. It does not interrupt an SDK
+    opening, after a backend operation and between exposures for live acquisition. It does not interrupt an SDK
     call. The job remains busy until service/context cleanup has completed.
     """
 
@@ -251,7 +251,7 @@ class SpectrumWorker:
         )
 
     def acquire(
-        self, settings, *, owner="spectrum", dark_mode="none", dark=None
+        self, settings, *, owner="spectrum", dark_mode="none", dark=None, publish_frame=None
     ) -> SpectrumJob:
         self._validate_request(settings)
         return self._submit(
@@ -262,6 +262,7 @@ class SpectrumWorker:
                 dark_mode=dark_mode,
                 dark=dark,
                 cancel_requested=cancelled,
+                **({"publish_frame": publish_frame} if publish_frame is not None else {}),
             ),
         )
 

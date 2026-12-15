@@ -12,6 +12,7 @@ import pytest
 
 from labtools.config.spectrum import SpectrumSettings
 from labtools.config.workspace import WorkspaceConfig
+from labtools.runtime.spectrum_worker import SpectrumWorker
 from labtools.runtime.workspace_spectrum_transport import WorkspaceSpectrumTransport
 from labtools.simulation.ownership import WorkspaceOwnership
 
@@ -95,7 +96,13 @@ def rig(monkeypatch):
             self.record("acquire")
             if failures["acquire"]:
                 raise primary
-            return np.array([500., 550., 600.]), np.array([12., 22., 12.])
+            x, y = np.array([500., 550., 600.]), np.array([12., 22., 12.])
+            publish = kwargs.get("publish_frame")
+            if publish is not None:
+                publish(1, x, y)
+                if kwargs["cancel_requested"]():
+                    raise asyncio.CancelledError()
+            return x, y
 
         async def get_dark_spectrum(self, **kwargs):
             self.record("dark")
@@ -241,3 +248,40 @@ def test_cancel_and_disconnect_failure_preserves_cancellation(rig):
         assert cancellation._horiba_cleanup_failures[-1] is cleanup
         assert instances[-1].closed
         assert ownership.status().resources[0].owner == "Spectrum"
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_live_preview_through_worker_keeps_reservation_until_cleanup(rig, stop):
+    ownership, boundary, instances, events, *_ = rig
+    worker = SpectrumWorker(boundary.service, backend="real")
+    request = replace(settings(), n_frames=120, combine_mode="mean")
+    previews = []
+    try:
+        with ownership.reserve("Spectrum"):
+            dark = worker.capture_dark(request).result(3)
+
+            def publish(centre, total, actual, frame, x, y):
+                assert events[-1][1] == "acquire"
+                assert ownership.status().resources[0].owner == "Spectrum"
+                previews.append((centre, total, actual, frame, x, y))
+
+            job = worker.acquire(request, dark_mode="pre_taken", dark=dark, publish_frame=publish)
+            if stop:
+                # Stop from the owning loop at the same frame boundary as the driver.
+                # A second operation below uses a direct cooperative flag to avoid a race.
+                job.result(3)
+                with pytest.raises(asyncio.CancelledError):
+                    asyncio.run(boundary.service.acquire(
+                        request, dark_mode="pre_taken", dark=dark,
+                        publish_frame=publish, cancel_requested=lambda: len(previews) == 2,
+                    ))
+            else:
+                result = job.result(3)
+                np.testing.assert_array_equal(result.intensity, [10., 20., 10.])
+                assert result.raw_intensity is None
+            assert instances[-1].closed and events[-1][1] == "disconnect"
+            assert previews[0][:4] == (1, 1, 550., 1)
+            np.testing.assert_array_equal(previews[0][-1], [10., 20., 10.])
+            assert ownership.status().resources[0].owner == "Spectrum"
+    finally:
+        worker.close()

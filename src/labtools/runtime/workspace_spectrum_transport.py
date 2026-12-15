@@ -64,6 +64,10 @@ class WorkspaceSpectrumTransport:
                     self.check()
                     return await backend.acquire(dark_mode)
 
+                async def acquire_live(self, dark_mode, **kwargs):
+                    self.check()
+                    return await backend.acquire_live(dark_mode, **kwargs)
+
                 async def acquire_with_dark(self, segments):
                     self.check()
                     return await backend.acquire_with_dark(segments)

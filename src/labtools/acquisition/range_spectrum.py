@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -165,6 +166,8 @@ async def get_range_spectrum(
     pre_taken_dark: DarkSpectrum | None = None,
     dark_segments: tuple[DarkSegment, ...] = (),
     stitcher=None,
+    publish_frame=None,
+    cancel_requested=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Acquire a stitched spectrum with selectable dark-frame behaviour."""
     if dark_mode not in {"none", "per_center", "per_frame", "pre_taken"}:
@@ -200,6 +203,8 @@ async def get_range_spectrum(
 
     captures: list[list] = []
     for index, center in enumerate(centers, start=1):
+        if cancel_requested is not None and cancel_requested():
+            raise asyncio.CancelledError("Spectrum acquisition cancelled")
         actual = await spec.set_wavelength(center)
         logger.info(
             "Capturing centre {}/{}: {:.3f} nm",
@@ -207,19 +212,30 @@ async def get_range_spectrum(
             len(centers),
             actual,
         )
+        segment = dark_segments[index - 1] if dark_segments else None
+        local_dark = (
+            DarkSpectrum(segment.wavelength_nm, segment.intensity) if segment is not None else None
+        )
+
+        def correct(x, y, *, local_dark=local_dark, center=center):
+            if local_dark is None:
+                return y
+            try:
+                return subtract_dark_spectrum(x, y, local_dark)
+            except ValueError as error:
+                raise ValueError(f"Dark grid differs at centre {center:.4f} nm; recapture the dark") from error
+
+        def publish_at_centre(frame, x, y, *, index=index, actual=actual, correct=correct):
+            publish_frame(index, len(centers), actual, frame, x, correct(x, y))
+
         x_data, y_data = await spec.get_spectrum(
             n_frames=n_frames,
             mode=mode,
             dark_frame_mode=frame_dark_mode,
+            **({"publish_frame": publish_at_centre} if publish_frame is not None else {}),
+            **({"cancel_requested": cancel_requested} if cancel_requested is not None else {}),
         )
-        if dark_segments:
-            segment = dark_segments[index - 1]
-            try:
-                y_data = subtract_dark_spectrum(
-                    x_data, y_data, DarkSpectrum(segment.wavelength_nm, segment.intensity)
-                )
-            except ValueError as error:
-                raise ValueError(f"Dark grid differs at centre {center:.4f} nm; recapture the dark") from error
+        y_data = correct(x_data, y_data)
         captures.append(_vendor_capture(x_data, y_data))
 
     x_out, y_out = (stitcher if stitcher is not None else _stitch_and_filter)(

@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import os
 import traceback
+from collections import deque
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -19,7 +20,7 @@ from loguru import logger
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -127,6 +128,13 @@ class HoribaRangeWindow(QMainWindow):
         self._async_tasks: list[tuple[QThread, AsyncTaskRunner]] = []
         self._spectrometer_busy = False
         self._operation_outcome = None
+        self._live_frames = deque(maxlen=1)
+        self._live_settings = None
+        self._live_line = None
+        self._live_previous = None
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(100)
+        self._live_timer.timeout.connect(self._draw_live_spectrum)
 
         self._apply_application_style()
 
@@ -361,7 +369,7 @@ class HoribaRangeWindow(QMainWindow):
         repeat_layout.setContentsMargins(0, 0, 0, 0)
         repeat_layout.setHorizontalSpacing(8)
         self.frames_box = QSpinBox()
-        self.frames_box.setRange(1, 100)
+        self.frames_box.setRange(1, 2_147_483_647)  # QSpinBox integer limit, not a detector limit.
         self.frames_box.setValue(1)
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["single", "mean", "median", "sigma_clip"])
@@ -451,7 +459,7 @@ class HoribaRangeWindow(QMainWindow):
         dark_form.addRow("Timing", self.background_timing)
         self.capture_dark_button = QPushButton("Capture reusable dark")
         self.load_dark_button = QPushButton("Load dark NPZ")
-        self.stop_button = QPushButton("Stop after current acquisition")
+        self.stop_button = QPushButton("Stop")
         self.stop_button.setEnabled(False)
         self.clear_dark_button = QPushButton("Clear")
         self.clear_dark_button.setObjectName("dangerButton")
@@ -494,6 +502,7 @@ class HoribaRangeWindow(QMainWindow):
         self.acquire_button.setObjectName("primaryButton")
         root.addWidget(self.connect_button)
         root.addWidget(self.acquire_button)
+        root.addWidget(self.stop_button)
 
         self._update_preset_controls()
 
@@ -850,12 +859,14 @@ class HoribaRangeWindow(QMainWindow):
         thread.start()
 
     def _thread_finished(self, task) -> None:
+        self._clear_live_spectrum()
         if task in self._async_tasks:
             self._async_tasks.remove(task)
         self._set_spectrometer_busy(False)
         self._update_background_controls()
 
     def _handle_cancelled(self) -> None:
+        self._clear_live_spectrum()
         self.set_status("Spectrum operation cancelled; backend cleanup completed.")
 
     def _start_operation(self, factory, done, error, message) -> None:
@@ -928,19 +939,79 @@ class HoribaRangeWindow(QMainWindow):
             self.save_png.isChecked(),
             self._selected_output_directory(),
         )
+        live = settings.backend == "real" and settings.combine_mode == "mean"
+        frames = self._live_frames
+
+        def publish(*frame):
+            # Bounded mailbox: the acquisition thread never touches Qt or Matplotlib.
+            frames.append(frame)
+
         self._start_operation(
             lambda: self._service.acquire(
                 settings,
                 dark_mode=mode,
                 dark=dark,
                 cancel_requested=self._cancel_event.is_set,
+                **({"publish_frame": publish} if live else {}),
             ),
             self._handle_acquire_done,
             self._handle_acquire_error,
             f"Acquiring {settings.start_nm:.2f}-{settings.end_nm:.2f} nm ({mode})...",
         )
+        if live and self._spectrometer_busy:
+            self._live_settings = (settings, dark is not None and not dark.segments)
+            self._live_timer.start()
+
+    def _draw_live_spectrum(self):
+        if self._live_settings is None or self._cancel_event.is_set():
+            return
+        try:
+            centre, centres, actual, frame, x, y = self._live_frames.pop()
+        except IndexError:
+            return
+        settings, before_dark = self._live_settings
+        x, y = bin_spectral_samples(x, y, settings.software_bin)
+        if self._live_line is None:
+            lines = [(line, line.get_visible()) for line in self.ax.lines]
+            self._live_previous = (
+                lines, self.ax.get_xlim(), self.ax.get_ylim(), self.ax.get_autoscalex_on(),
+                self.ax.get_autoscaley_on(), self.ax.get_title(), self.plot_meta.text(),
+            )
+            for line, _visible in lines:
+                line.set_visible(False)
+            self._live_line, = self.ax.plot([], [], color="#0b6fa4", linewidth=1.35)
+            self.ax.set_title("Live HORIBA centre spectrum")
+        self._live_line.set_data(x, y)
+        self.ax.relim(visible_only=True)
+        self.ax.autoscale(enable=True)
+        suffix = " | before stitched dark subtraction" if before_dark else ""
+        self.plot_meta.setText(
+            f"Live mean | centre {centre}/{centres} ({actual:.2f} nm)"
+            f" | frame {frame}/{settings.n_frames}{suffix}"
+        )
+        self.canvas.draw_idle()
+
+    def _clear_live_spectrum(self):
+        self._live_timer.stop()
+        self._live_frames.clear()
+        self._live_settings = None
+        if self._live_line is None:
+            return
+        self._live_line.remove()
+        self._live_line = None
+        lines, xlim, ylim, auto_x, auto_y, title, meta = self._live_previous
+        self._live_previous = None
+        for line, visible in lines:
+            line.set_visible(visible)
+        self.ax.relim(visible_only=True)
+        self.ax.set_xlim(xlim, auto=auto_x)
+        self.ax.set_ylim(ylim, auto=auto_y)
+        self.ax.set_title(title)
+        self.plot_meta.setText(meta)
+        self.canvas.draw_idle()
 
     def _handle_acquire_done(self, result: SpectrumResult) -> Path | None:
+        self._clear_live_spectrum()
         self.latest_result = result
         factor = result.settings.software_bin
         x_data, y_data = bin_spectral_samples(result.wavelength_nm, result.intensity, factor)
@@ -978,6 +1049,7 @@ class HoribaRangeWindow(QMainWindow):
         return saved
 
     def _handle_acquire_error(self, error: str) -> None:
+        self._clear_live_spectrum()
         summary = self._exception_summary(error)
         self.set_status("Acquisition failed: " + summary)
         self._show_error("Acquisition failed", summary, error)

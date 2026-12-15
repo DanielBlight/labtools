@@ -160,7 +160,7 @@ def wrapper(monkeypatch):
         if failure is not None:
             raise failure
 
-    module.asyncio = SimpleNamespace(sleep=sleep)
+    module.asyncio = SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError)
     return module.HoribaSpectrometer, sdk, sleeps
 
 
@@ -587,3 +587,55 @@ def test_detector_x_bin_refuses_unbinned_or_mismatched_sdk_data(wrapper):
     readout["yData"] = [[1.] * 1024]
     with pytest.raises(RuntimeError, match="256 binned columns"):
         run(spec._acquire_single())
+
+
+def test_live_mean_above_old_cap_matches_batch_and_keeps_snapshots(wrapper):
+    cls, _, _ = wrapper
+    spec = cls()
+    spec._exposure_time = 1.0
+    x = np.array([500., 550., 600.])
+    signal = np.arange(360., dtype=float).reshape(120, 3)
+    frames = iter(signal)
+    updates = []
+
+    async def ready():
+        return True
+
+    async def capture(*, open_shutter):
+        return x, next(frames) if open_shutter else np.full(3, 2.)
+
+    spec.ccd = SimpleNamespace(get_acquisition_ready=ready)
+    spec._acquire_single = capture
+    axis, result = run(spec.get_spectrum(
+        n_frames=120, mode="mean", dark_frame_mode="per_frame",
+        publish_frame=lambda *frame: updates.append(frame),
+    ))
+    np.testing.assert_array_equal(axis, x)
+    np.testing.assert_allclose(result, signal.mean(axis=0) - 2.)
+    assert [index for index, _, _ in updates] == list(range(1, 121))
+    for index, _, mean in updates:
+        np.testing.assert_allclose(mean, signal[:index].mean(axis=0) - 2.)
+
+
+def test_stop_after_dark_does_not_start_signal_exposure(wrapper):
+    cls, _, _ = wrapper
+    spec = cls()
+    spec._exposure_time = 1.0
+    exposures = []
+
+    async def ready():
+        return True
+
+    async def capture(*, open_shutter):
+        exposures.append(open_shutter)
+        return np.array([500.]), np.array([2.])
+
+    spec.ccd = SimpleNamespace(get_acquisition_ready=ready)
+    spec._acquire_single = capture
+    with pytest.raises(asyncio.CancelledError):
+        run(spec.get_spectrum(
+            n_frames=120, mode="mean", dark_frame_mode="per_frame",
+            cancel_requested=lambda: bool(exposures),
+            publish_frame=lambda *_: pytest.fail("No signal frame was acquired"),
+        ))
+    assert exposures == [False]

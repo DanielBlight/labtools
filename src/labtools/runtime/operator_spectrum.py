@@ -47,11 +47,16 @@ class WorkerSpectrumService:
         self.runtime.validate_range(settings)
         return await self._wait(self.runtime.worker.capture_dark(settings, owner="Spectrum"), cancel_requested)
 
-    async def acquire(self, settings, *, dark_mode="none", dark=None, cancel_requested=None):
+    async def acquire(
+        self, settings, *, dark_mode="none", dark=None, cancel_requested=None, publish_frame=None
+    ):
         if cancel_requested is not None and cancel_requested():
             raise asyncio.CancelledError("Spectrum operation cancelled before submission")
         self.runtime.validate_range(settings)
-        job = self.runtime.worker.acquire(settings, owner="Spectrum", dark_mode=dark_mode, dark=dark)
+        job = self.runtime.worker.acquire(
+            settings, owner="Spectrum", dark_mode=dark_mode, dark=dark,
+            **({"publish_frame": publish_frame} if publish_frame is not None else {}),
+        )
         return await self._wait(job, cancel_requested)
 
 

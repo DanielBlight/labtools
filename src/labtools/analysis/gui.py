@@ -101,6 +101,7 @@ class AnalysisPanel(QWidget):
         self._closed = False
         self._recipe_job = False
         self._display_valid = False
+        self._pixel_keys_armed = False
         self._display_arrays = {}
         self._details = {}
         self._map_cache = {}
@@ -210,6 +211,8 @@ class AnalysisPanel(QWidget):
         self.figure = Figure(figsize=(9, 6))
         self.canvas = FigureCanvasQTAgg(self.figure)
         self.canvas.setMinimumSize(0, 180)
+        self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.canvas.installEventFilter(self)
         self.toolbar = AnalysisToolbar(self.canvas, self)
         plot_layout.addWidget(self.toolbar)
         plot_layout.addWidget(self.canvas, 1)
@@ -231,6 +234,13 @@ class AnalysisPanel(QWidget):
         self.timer.start(80)
 
     def eventFilter(self, watched, event):
+        if (
+            watched is getattr(self, 'canvas', None)
+            and event.type() == QEvent.Type.KeyPress
+            and event.modifiers() == Qt.KeyboardModifier.NoModifier
+            and self._step_cube_pixel(event.key())
+        ):
+            return True
         if event.type() == QEvent.Type.Wheel and isinstance(watched, QComboBox):
             event.ignore()
             return True
@@ -394,6 +404,7 @@ class AnalysisPanel(QWidget):
     def selected(self, current, previous=None):
         if current is None:
             return
+        self._pixel_keys_armed = False
         self.node = self.nodes[current.data(0, Qt.ItemDataRole.UserRole)]
         self.raw_array.blockSignals(True)
         self.raw_array.clear()
@@ -573,27 +584,64 @@ class AnalysisPanel(QWidget):
         return iy, ix
 
     def pick_pixel(self, event):
-        if self._export_job or getattr(event, 'button', 1) != 1:
+        self._pixel_keys_armed = False
+        if self._export_job or self._fit_job or getattr(event, 'button', 1) != 1:
             return
         pixel = self._pixel(event)
         if pixel is not None and not self.toolbar.mode:
             iy, ix = pixel
+            if self._select_pixel(iy, ix) and self.node.arrays['mask'][iy, ix]:
+                self._pixel_keys_armed = True
+                self.canvas.setFocus(Qt.FocusReason.MouseFocusReason)
+
+    def _step_cube_pixel(self, key):
+        steps = {
+            Qt.Key.Key_Left: (0, -1), Qt.Key.Key_Right: (0, 1),
+            Qt.Key.Key_Down: (-1, 0), Qt.Key.Key_Up: (1, 0),
+        }
+        if (
+            key not in steps or not self._pixel_keys_armed or not self.canvas.hasFocus()
+            or self.node is None or self.node.kind != 'cube' or not self._display_valid
+            or self._fit_job or self._export_job or self.toolbar.mode
+        ):
+            return False
+        dy, dx = steps[key]
+        a = self.node.arrays
+        axes = self.figure.axes[0]
+        x0, x1 = axes.get_xlim()
+        y0, y1 = axes.get_ylim()
+        if (x1 - x0) * (a['x'][-1] - a['x'][0]) < 0:
+            dx = -dx
+        if (y1 - y0) * (a['y'][-1] - a['y'][0]) < 0:
+            dy = -dy
+        iy, ix = self.state.pixel_y + dy, self.state.pixel_x + dx
+        ny, nx = a['mask'].shape
+        if 0 <= iy < ny and 0 <= ix < nx and a['mask'][iy, ix]:
+            self._select_pixel(iy, ix)
+        return True
+
+    def _select_pixel(self, iy, ix):
+        if self.node.kind != 'cube' or not self._display_valid:
             self.controls['pixel_x'].setText(str(ix))
             self.controls['pixel_y'].setText(str(iy))
-            if self.node.kind == 'cube' and self._display_valid and not self._export_job:
-                pending = replace(self.state, pixel_x=ix, pixel_y=iy)
-                try:
-                    if self.read_controls() != pending:
-                        self.status.setText('Apply pending plot settings before selecting a pixel')
-                        return
-                    draw_cube_pixel(self.figure, self.node, pending, self._display_arrays, self._details)
-                    self.state = pending
-                    info = json.loads(self.metadata.toPlainText())
-                    info['display'] = self._details
-                    self.metadata.setPlainText(json.dumps(info, indent=2, allow_nan=False))
-                    self.canvas.draw_idle()
-                except (AnalysisError, ValueError) as error:
-                    self.fail(error)
+            return False
+        pending = replace(self.state, pixel_x=ix, pixel_y=iy)
+        try:
+            if replace(self.read_controls(), pixel_x=ix, pixel_y=iy) != pending:
+                self.status.setText('Apply pending plot settings before selecting a pixel')
+                return False
+            draw_cube_pixel(self.figure, self.node, pending, self._display_arrays, self._details)
+            self.state = pending
+            self.controls['pixel_x'].setText(str(ix))
+            self.controls['pixel_y'].setText(str(iy))
+            info = json.loads(self.metadata.toPlainText())
+            info['display'] = self._details
+            self.metadata.setPlainText(json.dumps(info, indent=2, allow_nan=False))
+            self.canvas.draw_idle()
+            return True
+        except (AnalysisError, ValueError) as error:
+            self.fail(error)
+            return False
 
     def hover_pixel(self, event):
         pixel = self._pixel(event)
