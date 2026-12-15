@@ -617,7 +617,8 @@ def test_live_mean_above_old_cap_matches_batch_and_keeps_snapshots(wrapper):
         np.testing.assert_allclose(mean, signal[:index].mean(axis=0) - 2.)
 
 
-def test_stop_after_dark_does_not_start_signal_exposure(wrapper):
+@pytest.mark.parametrize("mode", ["mean", "median"])
+def test_stop_after_dark_does_not_start_signal_exposure(wrapper, mode):
     cls, _, _ = wrapper
     spec = cls()
     spec._exposure_time = 1.0
@@ -634,8 +635,53 @@ def test_stop_after_dark_does_not_start_signal_exposure(wrapper):
     spec._acquire_single = capture
     with pytest.raises(asyncio.CancelledError):
         run(spec.get_spectrum(
-            n_frames=120, mode="mean", dark_frame_mode="per_frame",
+            n_frames=120, mode=mode, dark_frame_mode="per_frame",
             cancel_requested=lambda: bool(exposures),
             publish_frame=lambda *_: pytest.fail("No signal frame was acquired"),
         ))
     assert exposures == [False]
+
+
+@pytest.mark.parametrize("frame_interval, expected_indices", [
+    (1.0, list(range(1, 121))),
+    (0.25, [*range(1, 121, 2), 120]),
+])
+def test_live_median_above_old_cap_matches_batch(wrapper, monkeypatch, frame_interval, expected_indices):
+    cls, _, _ = wrapper
+    spec = cls()
+    spec._exposure_time = frame_interval
+    x = np.array([500., 550., 600.])
+    signal = np.arange(360., dtype=float).reshape(120, 3)
+    signal[::3, 0] += 10_000.  # Distinguish the median from a running mean.
+    dark = np.array([2., 4., 8.])
+    frames = iter(signal)
+    updates = []
+    clock = 0.0
+    monkeypatch.setitem(cls.get_spectrum.__globals__, "monotonic", lambda: clock)
+
+    async def ready():
+        return True
+
+    async def capture(*, open_shutter):
+        nonlocal clock
+        if open_shutter:
+            clock += frame_interval
+            return x, next(frames)
+        return x, dark
+
+    def publish(index, axis, median):
+        np.testing.assert_array_equal(axis, x)
+        updates.append((index, median.copy()))
+        median[:] = -1.  # A consumer must not be able to alter the saved result.
+
+    spec.ccd = SimpleNamespace(get_acquisition_ready=ready)
+    spec._acquire_single = capture
+    axis, result = run(spec.get_spectrum(
+        n_frames=120, mode="median", dark_frame_mode="single",
+        publish_frame=publish,
+    ))
+    np.testing.assert_array_equal(axis, x)
+    np.testing.assert_array_equal(result, np.median(signal - dark, axis=0))
+    assert [index for index, _ in updates] == expected_indices
+    for index, median in updates:
+        np.testing.assert_array_equal(median, np.median(signal[:index] - dark, axis=0))

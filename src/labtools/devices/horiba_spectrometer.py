@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from time import monotonic
 from typing import ClassVar, Self
 
 import numpy as np
@@ -625,6 +626,12 @@ class HoribaSpectrometer:
             ``"single"`` subtracts one dark frame captured at the start of the
             acquisition, and ``"per_frame"`` captures a dark frame for each
             repeated signal frame before subtracting it.
+        publish_frame : callable or None
+            Receive (completed frames, wavelength, combined intensity) snapshots.
+            Mean publishes each frame; median publishes the first and last frame
+            and at most twice per second in between.
+        cancel_requested : callable or None
+            Check for cooperative cancellation between exposures.
 
         Returns
         -------
@@ -673,6 +680,8 @@ class HoribaSpectrometer:
             _, dark = await self._acquire_single(open_shutter=False)
         frames = []
         mean = axis = None
+        live_median = mode == "median" and publish_frame is not None
+        next_median_preview = 0.0
         for index in range(1, n_frames + 1):
             check_cancel()
             if dark_frame_mode == "per_frame":
@@ -684,6 +693,20 @@ class HoribaSpectrometer:
                 y_data = y_data - dark
             if mode != "mean":
                 frames.append(y_data)
+                if live_median:
+                    if axis is None:
+                        axis = x_data.copy()
+                    elif axis.shape != x_data.shape or not np.allclose(
+                        axis, x_data, rtol=0.0, atol=1e-8
+                    ):
+                        raise RuntimeError("Wavelength grid changed during frame combination")
+                    if index == 1 or index == n_frames or monotonic() >= next_median_preview:
+                        median = combine_frames(frames, "median")
+                        check_cancel()
+                        publish_frame(index, axis.copy(), median.copy())
+                        if index == n_frames:
+                            return x_data, median
+                        next_median_preview = monotonic() + 0.5
                 continue
             if mean is None:
                 axis, mean = x_data.copy(), y_data.copy()

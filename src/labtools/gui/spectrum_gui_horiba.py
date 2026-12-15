@@ -939,7 +939,7 @@ class HoribaRangeWindow(QMainWindow):
             self.save_png.isChecked(),
             self._selected_output_directory(),
         )
-        live = settings.backend == "real" and settings.combine_mode == "mean"
+        live = settings.backend == "real" and settings.combine_mode in {"mean", "median"}
         frames = self._live_frames
 
         def publish(*frame):
@@ -986,7 +986,7 @@ class HoribaRangeWindow(QMainWindow):
         self.ax.autoscale(enable=True)
         suffix = " | before stitched dark subtraction" if before_dark else ""
         self.plot_meta.setText(
-            f"Live mean | centre {centre}/{centres} ({actual:.2f} nm)"
+            f"Live {settings.combine_mode} | centre {centre}/{centres} ({actual:.2f} nm)"
             f" | frame {frame}/{settings.n_frames}{suffix}"
         )
         self.canvas.draw_idle()
