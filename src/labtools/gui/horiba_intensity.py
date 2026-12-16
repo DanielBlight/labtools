@@ -89,6 +89,7 @@ class HoribaMapControls(QWidget):
             self.detector.setCurrentIndex(syncerity)
         self._preset_changed()
         self.start_button = QPushButton("Start map")
+        self.start_button.setObjectName("primaryButton")
         self.preview_button = QPushButton("Test exposure")
         self.stop_button = QPushButton("Stop")
         self.disconnect_button = QPushButton("Disconnect HORIBA")
