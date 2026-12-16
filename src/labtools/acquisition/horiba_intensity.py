@@ -49,8 +49,8 @@ class Settings:
             raise ValueError("Choose a positive centre (up to 1500 nm) and an increasing band")
         if not (vmin <= self.x0 < self.x1 <= vmax and vmin <= self.y0 < self.y1 <= vmax):
             raise ValueError("Choose increasing X/Y bounds inside the reviewed mirror voltage limits")
-        if not (2 <= self.nx <= 100 and 2 <= self.ny <= 100 and 0 <= self.settle <= 2):
-            raise ValueError("Use 2 to 100 points per axis and 0 to 2 s settle")
+        if not (2 <= self.nx <= 250 and 2 <= self.ny <= 250 and 0 <= self.settle <= 2):
+            raise ValueError("Use 2 to 250 points per axis and 0 to 2 s settle")
 
 
 def select_band(axis, settings):

@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, get_ident
@@ -11,7 +11,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from labtools.acquisition.horiba_intensity import Settings, new_result, save_map
+from labtools.acquisition.horiba_intensity import (
+    Settings,
+    acquire,
+    new_result,
+    save_map,
+)
 from labtools.runtime import horiba_intensity
 from labtools.runtime.horiba_intensity import HoribaIntensitySession
 from labtools.runtime.operator_spectrum import ensure_operator_spectrum
@@ -207,3 +212,45 @@ def test_failed_map_cleanup_faults_workspace_before_handoff(tmp_path, monkeypatc
                 move_manual(workspace, *home)
         assert events.count('home attempted') == 1
     assert all(state.owner is None for state in workspace._ownership.status().resources)
+
+
+@pytest.mark.parametrize('mode', ['fixed', 'zero'])
+@pytest.mark.parametrize(('nx', 'ny'), [(250, 2), (2, 250), (250, 250)])
+def test_horiba_grid_accepts_up_to_250_points_per_axis(mode, nx, ny):
+    settings = Settings(mode=mode, nx=nx, ny=ny)
+    settings.validate(-1, 1)
+    assert new_result(settings)['map'].shape == (ny, nx)
+
+
+@pytest.mark.parametrize(('nx', 'ny'), [(251, 250), (250, 251), (1, 250), (250, 1)])
+def test_horiba_grid_rejects_points_outside_axis_limits(nx, ny):
+    with pytest.raises(ValueError, match='2 to 250 points per axis'):
+        Settings(nx=nx, ny=ny).validate(-1, 1)
+
+
+def test_horiba_full_250_square_grid_visits_every_pixel():
+    settings = Settings(mode='zero', nx=250, ny=250, settle=0, dark=False, warmup=0)
+    settings.validate(-1, 1)
+    result = new_result(settings)
+    axis = np.arange(2.)
+    values = np.array([2., 3.])
+
+    async def read(light, _x, _y):
+        assert light
+        return axis, values
+
+    async def move_to(_x, _y):
+        pass
+
+    @asynccontextmanager
+    async def mirror_factory(_workspace):
+        yield SimpleNamespace(move_to=move_to)
+
+    session = SimpleNamespace(
+        batch=SimpleNamespace(borrow=lambda _owner: nullcontext()), workspace=None, read=read,
+    )
+    asyncio.run(acquire(session, settings, Event(), result, preview=False, mirror_factory=mirror_factory))
+    expected = np.arange(62_500).reshape(250, 250)
+    expected[1::2] = expected[1::2, ::-1].copy()
+    np.testing.assert_array_equal(result['sequence'], expected)
+    assert np.all(result['map'] == 5.)
