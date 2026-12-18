@@ -27,6 +27,7 @@ from PyQt6.QtWidgets import (
 from labtools.gui.camera_window import CameraWindow as BaseCameraWindow
 from labtools.gui.camera_window import ImageSurface
 from labtools.processing.camera_annotations import CameraAnnotations, image_point
+from labtools.runtime.camera_stream import native_camera_available
 from labtools.simulation.camera import SimulatedCamera, SimulatedIllumination
 
 
@@ -184,6 +185,7 @@ class CameraWindow(BaseCameraWindow):
         self._real_reserve = reserve
         self._illumination = SimulatedIllumination()
         self._source_mode = "simulation"
+        self._source_chosen = False
         sources = QHBoxLayout()
         sources.addWidget(QLabel("Preview source"))
         self.source = QComboBox()
@@ -249,12 +251,23 @@ class CameraWindow(BaseCameraWindow):
         self.spacing.valueChanged.connect(self.overlay_changed)
         self.ring_count.valueChanged.connect(self.overlay_changed)
         self.source.currentIndexChanged.connect(self.source_changed)
+        self.source.activated.connect(self._remember_source_choice)
         self.undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self.surface)
         self.undo_shortcut.setContext(Qt.ShortcutContext.WidgetShortcut)
         self.undo_shortcut.activated.connect(self.surface.undo)
         self.overlay_changed()
         self.annotation_changed()
         self.source_changed()
+
+    def _remember_source_choice(self, _index):
+        self._source_chosen = True
+
+    def prefer_connected_camera(self):
+        """Default the selector only; the operator still starts capture explicitly."""
+        real = self.source.findData("real")
+        if self._source_chosen or self.busy or real < 0 or self.isVisible():
+            return
+        self.source.setCurrentIndex(real if native_camera_available() else self.source.findData("simulation"))
 
     def overlay_changed(self):
         self.surface.annotations.configure(crosshair=self.crosshair.isChecked(), rings=self.rings.isChecked(),
@@ -294,6 +307,7 @@ class CameraWindow(BaseCameraWindow):
     def start(self):
         if self.busy:
             return
+        self._source_chosen = True
         simulated = self.source.currentData() == "simulation"
         self._source_mode = "simulation" if simulated else "real"
         self._factory = self._synthetic_factory if simulated else self._real_factory

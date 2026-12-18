@@ -239,9 +239,78 @@ def create_window(workspace):
             self.alignment_window.activateWindow()
 
         def open_camera(self):
+            if not simulated and (all_hardware or hardware_spectrum):
+                self.camera_window.prefer_connected_camera()
             self.camera_window.show()
             self.camera_window.raise_()
             self.camera_window.activateWindow()
+
+        def _extra_preference_fields(self):
+            mapping = self.pages["Intensity map"]
+            spectrum = self.pages["Spectrum"]
+            camera = self.camera_window
+            fields = [
+                ("preview_exposure_ms", camera.exposure_ms, "value"),
+                ("preview_gain", camera.gain, "value"),
+                ("preview_interval_ms", camera.display_ms, "value"),
+                ("preview_crosshair", camera.crosshair, "checked"),
+                ("preview_rings", camera.rings, "checked"),
+                ("preview_spacing", camera.spacing, "value"),
+                ("preview_ring_count", camera.ring_count, "value"),
+                ("spectrum_advanced", spectrum.advanced_group, "checked"),
+                ("spectrum_gain_choice", spectrum.gain_combo, "data"),
+                ("spectrum_speed_choice", spectrum.speed_combo, "data"),
+                ("spectrum_dark_source", spectrum.background_mode, "text"),
+                ("spectrum_dark_timing", spectrum.background_timing, "text"),
+                ("spectrum_dark_enabled", spectrum.use_background, "checked"),
+            ]
+            ccd = getattr(mapping, "horiba_map", None)
+            if ccd is not None:
+                fields.extend([
+                    ("horiba_preset", ccd.detector, "data"),
+                    ("horiba_mode", ccd.mode, "data"),
+                    ("horiba_gain", ccd.gain, "data"),
+                    ("horiba_speed", ccd.speed, "data"),
+                    ("horiba_exposure", ccd.exposure, "value"),
+                    ("horiba_slit", ccd.slit, "value"),
+                    ("horiba_centre", ccd.centre, "value"),
+                    ("horiba_low", ccd.low, "value"),
+                    ("horiba_high", ccd.high, "value"),
+                    ("horiba_dark", ccd.dark, "checked"),
+                    ("horiba_warmup", ccd.warmup, "value"),
+                    ("horiba_release", ccd.release_after_map, "checked"),
+                    ("horiba_log", ccd.log_colour_scale, "checked"),
+                    ("horiba_min", ccd.colour_min, "value"),
+                    ("horiba_max", ccd.colour_max, "value"),
+                    ("horiba_manual_limits", ccd.custom_colour_limits, "checked"),
+                    ("horiba_detector_selected", mapping.detector_selector, "index"),
+                ])
+            return fields
+
+        def _extra_preferences(self):
+            getters = {"value": "value", "checked": "isChecked", "text": "currentText",
+                       "data": "currentData", "index": "currentIndex"}
+            values = {}
+            for key, widget, kind in self._extra_preference_fields():
+                value = getattr(widget, getters[kind])()
+                if value is not None:
+                    values[key] = value
+            return values
+
+        def _restore_extra_preferences(self, data):
+            for key, widget, kind in self._extra_preference_fields():
+                if key not in data:
+                    continue
+                value = data[key]
+                if kind == "value":
+                    widget.setValue(value)
+                elif kind == "checked":
+                    widget.setChecked(value)
+                else:
+                    index = (widget.findData(value) if kind == "data" else
+                             widget.findText(value) if kind == "text" else value)
+                    if 0 <= index < widget.count():
+                        widget.setCurrentIndex(index)
 
         def restore_display(self):
             data = workspace.drafts.display
@@ -266,12 +335,13 @@ def create_window(workspace):
                 restore_experiment_preferences(self, data)
             if hasattr(mapping, "focus_controls"):
                 mapping.focus_controls.restore(data)
+            self._restore_extra_preferences(data)
 
         def display_preferences(self):
             mapping, spectrum, anneal = (self.pages[name] for name in ("Intensity map", "Spectrum", "Annealing"))
             from labtools.gui.experiment_panels import experiment_preferences
 
-            return {**experiment_preferences(self),
+            return {**experiment_preferences(self), **self._extra_preferences(),
                     **(mapping.focus_controls.preferences() if hasattr(mapping, "focus_controls") else {}), "map_log": mapping.log_colour_scale.isChecked(),
                     "map_manual_limits": mapping.custom_colour_limits.isChecked(),
                     "map_min": mapping.colour_min.value(), "map_max": mapping.colour_max.value(),
@@ -281,6 +351,7 @@ def create_window(workspace):
                     "camera_white_level": self.camera_window.white_level.value()}
 
         def save_preferences(self):
+            messages_before = len(workspace.drafts.store.messages)
             drafts = {"display": self.display_preferences()}
             if "Alignment" in self.pages:
                 from labtools.gui.workspace_hub import alignment_draft
@@ -303,7 +374,10 @@ def create_window(workspace):
                 self.overview_status.setText("Settings could not be saved: " + str(error))
                 self.report.setPlainText("Settings could not be saved: " + str(error))
                 return False
-            self.overview_status.setText("Settings saved")
+            self.overview_status.setText(
+                "Settings saved; see Diagnostics for skipped preferences"
+                if len(workspace.drafts.store.messages) > messages_before else "Settings saved"
+            )
             self.report.setPlainText("Operator settings saved to " + str(workspace.drafts.store.path)
                                      + "\n" + "\n".join(workspace.drafts.store.messages))
             return True

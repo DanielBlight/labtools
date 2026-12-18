@@ -185,7 +185,7 @@ class UnifiedDrafts:
             except (ValueError, TypeError, KeyError) as error:
                 self.store.messages.append("Alignment preferences ignored: " + str(error))
         display = drafts.pop("display", self.display)
-        self.display = validate_display(display)
+        self.display = merge_display_preferences(self.display, display, self.store.messages)
         payload["display"] = self.display
         # Preserve last valid workflow independently when another panel is invalid.
         for name, previous in self.values.items():
@@ -214,6 +214,55 @@ DISPLAY_TYPES = {"focus_enabled": bool, "focus_levels": str, "focus_sweeps": int
                  "sequence_spectrum_settle": float}
 
 
+def merge_display_preferences(previous, current, messages):
+    """Keep the last valid group without discarding changes in other tabs."""
+    groups = {key.partition("_")[0] for key in current}
+    merged = dict(previous)
+    for group in sorted(groups):
+        updates = {key: value for key, value in current.items() if key.partition("_")[0] == group}
+        try:
+            validate_display({**merged, **updates})
+        except (ValueError, TypeError) as error:
+            messages.append(f"{group} preferences not saved: {error}")
+        else:
+            merged.update(updates)
+    return merged
+
+
+DISPLAY_TYPES.update({
+    "preview_exposure_ms": float,
+    "preview_gain": float,
+    "preview_interval_ms": float,
+    "preview_crosshair": bool,
+    "preview_rings": bool,
+    "preview_spacing": float,
+    "preview_ring_count": int,
+    "spectrum_advanced": bool,
+    "spectrum_gain_choice": int,
+    "spectrum_speed_choice": int,
+    "spectrum_dark_source": str,
+    "spectrum_dark_timing": str,
+    "spectrum_dark_enabled": bool,
+    "horiba_preset": str,
+    "horiba_mode": str,
+    "horiba_gain": int,
+    "horiba_speed": int,
+    "horiba_exposure": float,
+    "horiba_slit": float,
+    "horiba_centre": float,
+    "horiba_low": float,
+    "horiba_high": float,
+    "horiba_dark": bool,
+    "horiba_warmup": int,
+    "horiba_release": bool,
+    "horiba_log": bool,
+    "horiba_min": float,
+    "horiba_max": float,
+    "horiba_manual_limits": bool,
+    "horiba_detector_selected": int,
+})
+
+
 def validate_display(data):
     if not isinstance(data, dict) or set(data) - set(DISPLAY_TYPES):
         raise ValueError("Unknown display preference")
@@ -224,8 +273,9 @@ def validate_display(data):
                 raise ValueError("Display number must be finite")
         elif type(value) is not kind:
             raise ValueError("Invalid display preference type")
-    if data.get("map_manual_limits") and data.get("map_min", 0) >= data.get("map_max", 1):
-        raise ValueError("Manual colour limits must increase")
+    for prefix in ("map", "horiba"):
+        if data.get(f"{prefix}_manual_limits") and data.get(f"{prefix}_min", 0) >= data.get(f"{prefix}_max", 1):
+            raise ValueError("Manual colour limits must increase")
     for name, low, high in (("camera_exposure_ms", .01, 10000), ("camera_gain", 1, 100), ("camera_interval_ms", 16, 10000), ("camera_white_level", 1, 65535)):
         if name in data and not low <= data[name] <= high:
             raise ValueError("Camera display preference outside GUI range")

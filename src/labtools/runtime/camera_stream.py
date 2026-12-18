@@ -26,6 +26,20 @@ class CameraTargets:
             return self._values
 
 
+def native_camera_available():
+    """Enumerate UC480 devices without opening a capture session."""
+    from loguru import logger
+
+    try:
+        from labtools.devices.uc480_camera import ThorlabsUC480Camera
+
+        return bool(ThorlabsUC480Camera.list_cameras())
+    except Exception as error:
+        # Missing DLLs/drivers and SDK enumeration errors are not fatal to preview.
+        logger.debug("UC480 discovery unavailable: {}", error)
+        return False
+
+
 def native_camera_factory(**kwargs):
     # Only explicit Start reaches this import, on the camera worker thread.
     from labtools.devices.uc480_camera import ThorlabsUC480Camera
