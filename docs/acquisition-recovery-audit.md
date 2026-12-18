@@ -1,0 +1,24 @@
+# Labtools acquisition recovery audit
+
+Baseline: `8cf5d79`. A completed exposure in RAM, a final archive saved on Stop, and a crash-durable checkpoint are different guarantees. Resume must be explicit, must not bypass normal resource ownership, and must not infer the physical state of the sample after a restart.
+
+| Workflow | Baseline persistence and resume | Sensible recovery boundary |
+| --- | --- | --- |
+| SPAD/IDQ Intensity Map | `acquisition/intensity_map.py` writes `intensity_map_checkpoint.npz` periodically (default every 10 points), checkpoints on orderly termination, validates the requested map on resume, and records session IDs. Memory-only maps cannot resume. | Keep the existing format and Resume map path. Test hard interruption separately from Stop. |
+| Hyperspectral | `acquisition/hyperspectral.py` kept spectra in RAM until final/partial NPZ publication. `runtime/experiment_workflows.py` saved reusable dark separately. No restart resume. | Implemented here: one SQLite transaction per completed pixel; resume from the first uncommitted pixel. Keep `cube.npz` and its `completed_mask` for Analysis. |
+| HORIBA CCD Intensity Map | `gui/horiba_intensity.py` and `acquisition/horiba_intensity.py` retain live/partial results in memory and publish on completion, orderly stop, or manual save. This is not the SPAD checkpoint path. | Next: journal a complete CCD pixel after its exposure group, preserving signed counts, frame sums/peaks, order and dark identity. Keep existing NPZ export and release-after-map behaviour. |
+| Z-focus stacks | `runtime/focus_stack.py` starts SPAD child maps with `resume_directory=None`; saved child maps can have checkpoints. The HORIBA focus path saves individual planes, not a restartable stack. | Record completed planes and the active plane, then resume only after verified stage state, matching focus plan and sample alignment. Never blindly replay an ANC350 move after restart. |
+| Spectrum | Live mean/median previews are not saved frame state. Spectrum saves a final stitched result, not a resumable acquisition. | Persist completed centre/frame groups plus axis and dark identity. Mean can use sum/count; exact median and sigma clipping require retained samples. A half-exposed frame is not resumable. |
+| Annealing / repeat sequences | `acquisition/laser_anneal.py` flushes position CSV rows when logging is enabled; `runtime/experiment_workflows.py` writes program/sequence manifests at workflow boundaries. No trustworthy automatic continuation of an interrupted dose. | Preserve logs and measurement artifacts. Mark an in-flight dose uncertain and require operator reconciliation before any further dose. Never auto-replay an interrupted exposure or whole cycle. |
+| Camera / alignment preview and offline Analysis | Preview streams and Analysis views are not measurement runs. Explicit saved camera darks and Analysis exports are separate. | Do not silently record preview streams or resume hardware on startup. |
+
+## Hyperspectral operation
+
+- Leave **Save results to disk** checked. Each pixel becomes visible as completed after SQLite commits its spectrum. SQLite uses `synchronous=FULL` and an exclusive writer lock. Use a local disk for acquisition; copy the closed run folder to shared storage afterwards. A power failure, storage failure or filesystem that does not honour sync can still lose data.
+- After a restart, open **Hyperspectral → Resume saved cube**, select `cube.npz.checkpoint.sqlite3` inside the original `cube-*` directory, and confirm the sample, focus and alignment are unchanged. Keep `dark.npz` and any SQLite `-journal` file beside the checkpoint. Resume uses the original grid, Spectrum settings and source fingerprint. It validates the saved dark and mirror identity and refuses a changed wavelength axis.
+- A pixel interrupted before commit is reacquired. An existing partial `cube.npz` remains readable in Analysis. A completed `cube.npz` replaces it atomically, records how many pixels were restored at the start of the resumed session, and allows removal of the checkpoint. If final export fails, committed pixels remain in the checkpoint.
+- No migration can recover pixels from a run made before this patch if they existed only in RAM. Saving disabled still means memory-only. Sequence-owned cube checkpoints are deliberately blocked from independent acquisition resume; do not use them to bypass dose reconciliation.
+
+## Acceptance on Windows
+
+Run a small simulated cube, Stop after a few pixels, close/reopen, then resume. Repeat with a disposable simulation run terminated from Task Manager. Check the first new pixel, final Analysis mask and saved dark. On the lab PC, repeat an orderly Stop/resume on a small scan with unchanged alignment before relying on restart recovery for a long measurement. Do not interrupt Windows during a real acquisition just to test recovery.

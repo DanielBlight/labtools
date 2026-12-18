@@ -1,6 +1,7 @@
 """Unified point-dose, hyperspectral and repeat-sequence operator panels."""
 
 import asyncio
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import replace
@@ -23,6 +24,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
@@ -560,6 +562,10 @@ class CubePanel(MeasurementView, TaskPanel):
         enabled = bool(getattr(workspace, "simulation_only", False) or getattr(workspace, "all_hardware_enabled", False))
         self.start_button.setEnabled(enabled)
         self.capture_dark_button.setEnabled(enabled)
+        self.resume_button = QPushButton("Resume saved cube")
+        self.resume_button.setEnabled(enabled)
+        self.resume_button.clicked.connect(self.resume_cube)
+        self.controls.insertWidget(self.controls.count() - 1, self.resume_button)
 
     def browse(self):
         path = QFileDialog.getExistingDirectory(self, "Cube output", self.output.text())
@@ -675,12 +681,44 @@ class CubePanel(MeasurementView, TaskPanel):
         else:
             super().follow_latest_pixel()
 
-    def start(self):
+    def resume_cube(self):
+        if self.busy:
+            return
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "Select interrupted hyperspectral checkpoint", self.output.text(),
+            "Hyperspectral checkpoint (*.checkpoint.sqlite3)",
+        )
+        if not selected:
+            return
+        checkpoint = Path(selected)
+        if checkpoint.name != "cube.npz.checkpoint.sqlite3":
+            self.status.setText("Select cube.npz.checkpoint.sqlite3 from the interrupted run")
+            return
+        self.start(resume_path=checkpoint.with_name("cube.npz"))
+
+    def start(self, *, resume_path=None):
         if self.busy:
             return
         try:
-            config = self.snapshot()
-            dark = self.selected_dark(config)
+            if resume_path is None:
+                config = self.snapshot()
+                dark = self.selected_dark(config)
+            else:
+                from labtools.io.hyperspectral_checkpoint import resume_config
+                from labtools.runtime.experiment_workflows import cube_source_identity
+
+                config = resume_config(resume_path, source_identity=cube_source_identity(self.workspace))
+                dark = (load_dark_record(resume_path.with_name("dark.npz"))
+                        if config.dark_mode == "pre_taken" else None)
+                validate_cube(self.workspace, config, dark)
+                if QMessageBox.question(
+                    self, "Resume hyperspectral scan",
+                    f"Resume {resume_path.parent.name} using its saved {config.x_points} × {config.y_points} grid "
+                    "and Spectrum settings? Check that the sample, focus and alignment are unchanged.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                ) != QMessageBox.StandardButton.Yes:
+                    return
             settings = config.spectrum
             self.spectrum_summary.setText(
                 f"Run: {settings.start_nm:g}–{settings.end_nm:g} nm | {settings.exposure_s:g} s | "
@@ -688,8 +726,8 @@ class CubePanel(MeasurementView, TaskPanel):
                 + settings.readout_summary()
             )
             self.latest_pixel_button.setText("Follow latest spectrum")
-            save = self.save_output.isChecked()
-            if save and not self.output.text().strip():
+            save = resume_path is not None or self.save_output.isChecked()
+            if save and resume_path is None and not self.output.text().strip():
                 raise ValueError("Choose a cube output folder or disable saving")
             from labtools.gui.retained_run_controls import allow_replacement
 
@@ -698,14 +736,19 @@ class CubePanel(MeasurementView, TaskPanel):
             self.run_settings = config
             def run():
                 with self.batch.borrow("Spectrum"), self.batch.borrow("Intensity map"):
-                    path = unique_directory(self.output_path, "cube") / "cube.npz" if save else None
+                    path = resume_path
+                    if path is None and save:
+                        path = unique_directory(self.output_path, "cube") / "cube.npz"
+                    if path is not None:
+                        self.report(f"Cube output: {path.parent}")
                     return run_cube(self.workspace, config, stop=self.stop_event, output_path=path,
                         display=self.publish, dark=dark, on_dark=self._publish_dark,
+                        **({"resume": True} if resume_path is not None else {}),
                         progress=lambda p: self.report("Capturing one dark for the map" if p.phase == "capturing_dark"
                             else f"Cube: {p.completed_points}/{p.total_points} pixels"))
             self.output_path = Path(self.output.text())
             self.launch(run, ("Spectrum", "Intensity map"), saved_on_success=save)
-        except (ValueError, RuntimeError, OSError) as error:
+        except (ValueError, RuntimeError, OSError, sqlite3.Error, BadZipFile, TypeError) as error:
             self.status.setText(str(error))
 
     def completed(self, result):

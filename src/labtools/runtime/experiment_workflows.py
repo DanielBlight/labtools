@@ -1,6 +1,7 @@
 """Qt-free anneal programs, shared-worker cubes and exclusive repeat sequences."""
 
 import asyncio
+import hashlib
 import json
 import uuid
 from contextlib import asynccontextmanager
@@ -188,8 +189,13 @@ def capture_cube_dark(workspace, settings, stop):
     return job.result()
 
 
+def cube_source_identity(workspace):
+    sources = [(source.field, source.sha256) for source in workspace.plan.sources]
+    return hashlib.sha256(json.dumps(sources).encode()).hexdigest()
+
+
 def run_cube(workspace, config, *, stop=None, output_path=None, progress=None,
-             display=None, dark=None, on_dark=None):
+             display=None, dark=None, on_dark=None, resume=False, resume_allowed=True):
     from labtools.runtime.hyperspectral import open_hyperspectral_service
     from labtools.runtime.operator_spectrum import ensure_operator_spectrum
 
@@ -217,10 +223,15 @@ def run_cube(workspace, config, *, stop=None, output_path=None, progress=None,
     def publish_dark(record):
         if on_dark is not None:
             on_dark(record)
-        if output_path is not None:
-            from labtools.io.spectrum_records import save_dark_record
 
-            save_dark_record(output_path.with_name("dark.npz"), record)
+    def restore(wavelength, cube, mask):
+        if live is None:
+            return
+        for iy, ix in zip(*np.nonzero(mask), strict=True):
+            spectrum = cube[iy, ix]
+            spectrum.setflags(write=False)
+            live.publish(iy, ix, wavelength, spectrum)
+            integrated[iy, ix] = float(np.sum(spectrum))
 
     async def operation(job_cancelled):
         def cancelled():
@@ -231,6 +242,9 @@ def run_cube(workspace, config, *, stop=None, output_path=None, progress=None,
                 config, dark=dark, output_path=output_path, progress=progress,
                 cancel_requested=cancelled, pixel_callback=pixel,
                 dark_callback=publish_dark,
+                **({"resume": True, "restored_callback": restore} if resume else {}),
+                **({"resume_allowed": False} if not resume_allowed else {}),
+                **({"source_identity": cube_source_identity(workspace)} if output_path is not None else {}),
             )
 
     job = runtime.worker.submit_operation(config.spectrum, operation, owner="Hyperspectral")
@@ -333,7 +347,7 @@ def run_sequence(workspace, program, measurement, request, *, cycles, output_roo
                     display("map", result)
             else:
                 with batch.borrow("Spectrum"), batch.borrow("Intensity map"):
-                    result = run_cube(workspace, request, stop=stop, output_path=step / "cube.npz" if step else None, display=display, dark=cube_dark)
+                    result = run_cube(workspace, request, stop=stop, output_path=step / "cube.npz" if step else None, display=display, dark=cube_dark, resume_allowed=False)
                 if display is not None:
                     display("cube", result)
             record["retained_steps"].append({"cycle": cycle, "phase": phase, "role": role, "result": result,

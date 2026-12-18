@@ -426,3 +426,109 @@ def test_one_dark_before_first_move_and_post_stitch_subtraction(config, tmp_path
     with pytest.raises(ValueError, match="settings differ"):
         run(service_.acquire(mismatched, dark=record))
     assert not events
+
+
+def test_process_exit_recovers_committed_pixels_and_original_dark(config, tmp_path):
+    import json
+    import subprocess
+    import sys
+    from dataclasses import asdict
+
+    from labtools.analysis.loaders import LoadSession
+    from labtools.io.hyperspectral_checkpoint import checkpoint_path, resume_config
+
+    config = replace(config, dark_mode='once_per_map')
+    output = tmp_path / 'cube.npz'
+    script = '''
+import asyncio, json, os, sys
+from pathlib import Path
+from labtools.acquisition.hyperspectral import HyperspectralService
+from labtools.config.hyperspectral import HyperspectralConfig
+from labtools.config.spectrum import SpectrumSettings
+from labtools.simulation.hyperspectral import open_simulated_hyperspectral_mirror
+from labtools.runtime.spectrum_backend import create_spectrum_service
+
+settings = json.loads(sys.argv[1])
+settings['spectrum'] = SpectrumSettings(**settings['spectrum'])
+config = HyperspectralConfig(**settings)
+service = HyperspectralService(create_spectrum_service(backend='simulation'), open_simulated_hyperspectral_mirror)
+def crash(event):
+    if event.phase == 'point_started' and event.completed_points == 2:
+        os._exit(73)
+asyncio.run(service.acquire(config, output_path=Path(sys.argv[2]), progress=crash))
+'''
+    process = subprocess.run([sys.executable, '-c', script, json.dumps(asdict(config)), str(output)],
+                             capture_output=True, timeout=20, check=False)
+    assert process.returncode == 73, process.stderr.decode()
+    assert not output.exists()
+    assert checkpoint_path(output).is_file()
+    assert resume_config(output) == config
+    dark_path = output.with_name('dark.npz')
+    original_dark = dark_path.read_bytes()
+    dark_path.write_bytes(original_dark + b'changed')
+    with pytest.raises(ValueError, match='dark is missing or changed'):
+        run(service().acquire(config, output_path=output, resume=True))
+    dark_path.write_bytes(original_dark)
+    with pytest.raises(ValueError, match='does not match'):
+        run(service().acquire(replace(config, x_points=4), output_path=output, resume=True))
+    events = []
+    result = run(service().acquire(config, output_path=output, resume=True, progress=events.append))
+    assert [(event.y_index, event.x_index) for event in events if event.phase == 'point_started'] == [
+        (0, 2), (1, 0), (1, 1), (1, 2),
+    ]
+    assert not any(event.phase == 'capturing_dark' for event in events)
+    assert dark_path.read_bytes() == original_dark
+    assert result.provenance.resumed_from_points == 2
+    np.testing.assert_array_equal(result.intensity, run(service().acquire(config)).intensity)
+    assert not checkpoint_path(output).exists()
+    assert LoadSession().load(output).arrays['mask'].all()
+
+
+def test_checkpoint_survives_final_archive_failure(config, tmp_path, monkeypatch):
+    from labtools.acquisition import hyperspectral
+    from labtools.io.hyperspectral_checkpoint import checkpoint_path
+
+    output = tmp_path / 'cube.npz'
+
+    def fail(*_args, **_kwargs):
+        raise OSError('final save failed')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hyperspectral, 'save_hyperspectral_result', fail)
+        with pytest.raises(OSError, match='final save failed'):
+            run(service().acquire(config, output_path=output))
+    assert checkpoint_path(output).exists() and not output.exists()
+    events = []
+    result = run(service().acquire(config, output_path=output, resume=True, progress=events.append))
+    assert result.completed_points == 6 and result.provenance.resumed_from_points == 6
+    assert not any(event.phase == 'point_started' for event in events)
+
+
+def test_sequence_checkpoint_refuses_independent_resume(config, tmp_path):
+    from labtools.io.hyperspectral_checkpoint import resume_config
+
+    output = tmp_path / 'cube.npz'
+    run(service().acquire(config, output_path=output, resume_allowed=False, cancel_requested=lambda: True))
+    with pytest.raises(ValueError, match='annealing sequence'):
+        resume_config(output)
+    with pytest.raises(ValueError, match='annealing sequence'):
+        run(service().acquire(config, output_path=output, resume=True))
+
+
+def test_checkpoint_excludes_concurrent_writer_and_changed_source(config, tmp_path):
+    import sqlite3
+
+    from labtools.io.hyperspectral_checkpoint import open_checkpoint, resume_config
+
+    output = tmp_path / 'cube.npz'
+    with (
+        open_checkpoint(output, config, resume=False, source_identity='original'),
+        pytest.raises(sqlite3.OperationalError, match='locked'),
+        open_checkpoint(output, config, resume=True, source_identity='original'),
+    ):
+        pytest.fail('Two acquisition writers must not share a checkpoint')
+    with pytest.raises(ValueError, match='source files changed'):
+        resume_config(output, source_identity='changed')
+    with pytest.raises(ValueError, match='source files changed'):
+        run(service().acquire(config, output_path=output, resume=True, source_identity='changed'))
+    assert resume_config(output, source_identity='original') == config

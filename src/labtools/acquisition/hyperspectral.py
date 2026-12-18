@@ -8,12 +8,13 @@ y-major rows, with x increasing within each row.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
 import tempfile
 from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -77,6 +78,7 @@ class HyperspectralProvenance:
     row_count: int = 0
     x_bin_mode: str = "none"
     x_bin_factor: int = 1
+    resumed_from_points: int = 0
 
 
 @dataclass(frozen=True)
@@ -236,25 +238,86 @@ class HyperspectralService:
         pixel_callback=None,
         cancel_requested: CancelCallback | None = None,
         dark_callback=None,
+        resume: bool = False,
+        restored_callback=None,
+        resume_allowed: bool = True,
+        source_identity: str | None = None,
     ) -> HyperspectralResult:
         if self._closed:
             raise RuntimeError("HyperspectralService is closed")
         config.validate()
+        if resume and output_path is None:
+            raise ValueError("Resume requires a saved hyperspectral run")
+        if output_path is not None:
+            output_path = Path(output_path).resolve()
+            if output_path.exists() and not resume:
+                raise FileExistsError(output_path)
+        from labtools.io.hyperspectral_checkpoint import (
+            checkpoint_path,
+            open_checkpoint,
+        )
+
+        context = (open_checkpoint(output_path, config, resume=resume, resume_allowed=resume_allowed,
+                                   source_identity=source_identity) if output_path else nullcontext())
+        with context as checkpoint:
+            if resume and output_path.exists() and load_hyperspectral_result(output_path).status == "complete":
+                raise ValueError("This hyperspectral scan is already complete")
+            final = await self._acquire(
+                config, dark=dark, output_path=output_path, progress=progress,
+                pixel_callback=pixel_callback, cancel_requested=cancel_requested,
+                dark_callback=dark_callback, checkpoint=checkpoint, resume=resume,
+                restored_callback=restored_callback,
+            )
+        if checkpoint is not None and final.status == "complete":
+            try:
+                checkpoint_path(output_path).unlink(missing_ok=True)
+            except OSError:
+                # The final archive is already committed; leftover checkpoint is harmless.
+                pass
+        return final
+
+    async def _acquire(
+        self, config, *, dark, output_path, progress, pixel_callback, cancel_requested,
+        dark_callback, checkpoint, resume, restored_callback,
+    ) -> HyperspectralResult:
+        from labtools.io.hyperspectral_checkpoint import commit_pixel, restore_pixels
+        from labtools.io.spectrum_records import load_dark_record, save_dark_record
+
+        if self._closed:
+            raise RuntimeError("HyperspectralService is closed")
+        config.validate()
+        dark_path = output_path.with_name("dark.npz") if output_path else None
+        if dark_path is not None and not resume and config.dark_mode in {"once_per_map", "pre_taken"} and dark_path.exists():
+            raise FileExistsError(dark_path)
+        if resume and config.dark_mode in {"once_per_map", "pre_taken"} and dark_path.is_file():
+            dark = load_dark_record(dark_path)
         if config.dark_mode == "pre_taken" and dark is None:
             raise ValueError("pre_taken dark mode requires a DarkRecord")
         if dark is not None:
-            if config.dark_mode != "pre_taken":
+            if config.dark_mode != "pre_taken" and not (resume and config.dark_mode == "once_per_map"):
                 raise ValueError("A supplied dark requires pre_taken mode")
             dark.validate_for(config.spectrum)
         effective_dark_mode = "pre_taken" if config.dark_mode == "once_per_map" else config.dark_mode
-        if output_path is not None and output_path.exists():
-            raise FileExistsError(output_path)
         x_v = np.linspace(config.x_start_v, config.x_stop_v, config.x_points)
         y_v = np.linspace(config.y_start_v, config.y_stop_v, config.y_points)
         completed = np.zeros((config.y_points, config.x_points), dtype=bool)
         wavelength = np.empty(0, dtype=float)
         cube = np.empty((config.y_points, config.x_points, 0), dtype=float)
+        previous_mirror = previous_dark_hash = None
+        if resume:
+            wavelength, cube, completed, previous_mirror, previous_dark_hash = restore_pixels(
+                checkpoint, completed.shape,
+            )
+            if previous_dark_hash is not None and (
+                dark is None or not dark_path.is_file()
+                or hashlib.sha256(dark_path.read_bytes()).hexdigest() != previous_dark_hash
+            ):
+                raise ValueError("Original checkpoint dark is missing or changed; cannot resume")
+            if restored_callback is not None and completed.any():
+                restored_callback(wavelength, cube, completed)
         total = config.x_points * config.y_points
+        done = int(completed.sum())
+        resumed_from_points = done
         mirror_identity = "unknown"
         status = "failed"
         failure: Exception | None = None
@@ -279,6 +342,7 @@ class HyperspectralService:
                 archive_schema_version=HYPERSPECTRAL_ARCHIVE_SCHEMA_VERSION,
                 config_schema_version=HYPERSPECTRAL_CONFIG_SCHEMA_VERSION,
                 scan_order="y-major/x-minor",
+                resumed_from_points=resumed_from_points,
                 created_utc=datetime.now(UTC).isoformat(),
                 dark_mode=config.dark_mode,
                 dark_record_id=dark.record_id if dark is not None else None,
@@ -309,7 +373,7 @@ class HyperspectralService:
                 str(problem) if problem else None,
             )
 
-        emit("starting", 0)
+        emit("starting", done)
         try:
             async with self._mirror_factory() as mirror:
                 mirror_identity = mirror.backend_identity
@@ -320,23 +384,33 @@ class HyperspectralService:
                     raise ValueError(
                         "Mirror backend identity does not match requested backend"
                     )
-                if config.dark_mode == "once_per_map":
-                    emit("capturing_dark", 0)
+                if previous_mirror is not None and previous_mirror != mirror_identity:
+                    raise ValueError("Checkpoint mirror identity does not match the current mirror")
+                if config.dark_mode == "once_per_map" and dark is None:
+                    emit("capturing_dark", done)
                     dark = await self._spectra.capture_dark(
                         config.spectrum, cancel_requested=cancel_requested,
                     )
-                if dark is not None and dark_callback is not None:
-                    dark_callback(dark)
+                dark_hash = previous_dark_hash
+                if dark is not None:
+                    if checkpoint is not None and dark_hash is None:
+                        with tempfile.TemporaryDirectory(dir=dark_path.parent) as folder:
+                            temporary_dark = Path(folder) / dark_path.name
+                            save_dark_record(temporary_dark, dark)
+                            with temporary_dark.open("r+b") as stream:
+                                dark_hash = hashlib.sha256(stream.read()).hexdigest()
+                                os.fsync(stream.fileno())
+                            os.replace(temporary_dark, dark_path)
+                    if dark_callback is not None:
+                        dark_callback(dark)
                 for iy, y in enumerate(y_v):
                     for ix, x in enumerate(x_v):
+                        if completed[iy, ix]:
+                            continue
                         if cancel_requested is not None and cancel_requested():
-                            status = "cancelled"
-                            emit("cancelled", int(completed.sum()), iy, ix)
-                            partial = result(status)
-                            if output_path is not None:
-                                save_hyperspectral_result(partial, output_path)
-                            return partial
-                        emit("point_started", int(completed.sum()), iy, ix)
+                            # Exit the mirror context before publishing the partial archive.
+                            raise asyncio.CancelledError()
+                        emit("point_started", done, iy, ix)
                         await mirror.move_to(float(x), float(y))
                         if config.settle_time_s:
                             await asyncio.sleep(config.settle_time_s)
@@ -368,14 +442,17 @@ class HyperspectralService:
                                 )
                             )
                             values = values * modulation
+                        if checkpoint is not None:
+                            commit_pixel(checkpoint, done, wavelength, values, mirror_identity, dark_hash)
                         cube[iy, ix] = values
                         completed[iy, ix] = True
+                        done += 1
                         if pixel_callback is not None:
                             # This row is complete and is never written again.
                             pixel = cube[iy, ix]
                             pixel.setflags(write=False)
                             pixel_callback(iy, ix, wavelength, pixel)
-                        emit("point_completed", int(completed.sum()), iy, ix)
+                        emit("point_completed", done, iy, ix)
                 status = "complete"
         except asyncio.CancelledError:
             status = "cancelled"
@@ -387,9 +464,9 @@ class HyperspectralService:
             failure = error
             status = "failed"
         final = result(status, failure)
-        if output_path is not None:
+        if output_path is not None and not (resume and failure is not None and output_path.exists()):
             try:
-                save_hyperspectral_result(final, output_path)
+                save_hyperspectral_result(final, output_path, overwrite=resume)
             except BaseException as persistence_error:
                 if isinstance(persistence_error, (KeyboardInterrupt, SystemExit)):
                     raise
